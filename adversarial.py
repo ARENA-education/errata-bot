@@ -220,9 +220,11 @@ def diff_of(orig: Path, work: Path, changed: list[str]) -> str:
 
 
 def run(*, work: Path, orig: Path, run_dir: Path, name: str, verdict: dict, raw: str, model: str,
-        attack_model: str, image: str, here: Path, session_dir: Path, run_claude, take_slot, changed_files, log) -> Result:
+        attack_model: str, image: str, here: Path, session_dir: Path, run_claude, take_slot, changed_files, log,
+        effort: str = "", attack_effort: str = "") -> Result:
     """Attack, run, revise, repeat. `run_claude(work, prompt, name, session_dir, model, resume=, schema=,
-    workdir=, mounts=)` runs one Claude session; `take_slot()` charges one run to the daily cap;
+    workdir=, mounts=, effort=)` runs one Claude session (the fixer's at `effort`, the attacker's at
+    `attack_effort`; empty means Claude Code's default); `take_slot()` charges one run to the daily cap;
     `changed_files()` lists the files the fix changes."""
     res = Result()
     adv, attack_in = run_dir / "adv", run_dir / "attack-in"
@@ -244,7 +246,7 @@ def run(*, work: Path, orig: Path, run_dir: Path, name: str, verdict: dict, raw:
         write_diff()
         prompt = attack_prompt(attack_md, verdict) if not attack_id else reattack_prompt(round_no, res.cases, verdict)
         raw_a = run_claude(adv, prompt, f"{name}-attack{round_no}", attack_session, attack_model, resume=attack_id,
-                           schema="attack.schema.json", workdir="/adv",
+                           schema="attack.schema.json", workdir="/adv", effort=attack_effort,
                            mounts=[(work, "/repo", True), (orig, "/orig", True), (attack_in, "/attack-in", True)])
         out_a = _json(raw_a)
         res.extra_cost = max(res.extra_cost, float(out_a.get("total_cost_usd") or 0.0))  # session total so far
@@ -272,7 +274,7 @@ def run(*, work: Path, orig: Path, run_dir: Path, name: str, verdict: dict, raw:
             res.note = "stopped early: the bot's daily run cap was reached"
             break
         raw_f = run_claude(work, revise_prompt(round_no, res.cases, summary), f"{name}-revise{round_no}", session_dir,
-                           model, resume=fixer_id, mounts=[(work, "/repo", False), (adv, "/adv", True)])
+                           model, resume=fixer_id, mounts=[(work, "/repo", False), (adv, "/adv", True)], effort=effort)
         out_f = _json(raw_f)
         v = out_f.get("structured_output")
         if out_f.get("is_error") or not isinstance(v, dict) or v.get("decision") != "FIXED":

@@ -62,6 +62,11 @@ the course repo and is not wired up here.
 - Model: `ERRATA_BOT_MODEL` (default opus). Anyone can pick another for a thread by saying
   "use sonnet" (or `haiku`, `fable`; see `ERRATA_BOT_MODELS`) when mentioning the bot; it sticks
   for that thread. Each finished run logs its token use and the plan's usage meters.
+- Effort: `ERRATA_BOT_EFFORT` (default high), passed to `claude --effort`. A thread can pick
+  `low`, `medium`, `high` or `xhigh` by saying "effort xhigh" (or "use xhigh effort"); it sticks
+  for that thread like the model. `max` is not offered: asking for it gets `xhigh`, with a
+  note in the reply. The adversarial reviewer runs at `ERRATA_BOT_ATTACK_EFFORT` (default:
+  Claude Code's own default for its model).
 - Every PR needs a maintainer's review like any other.
 
 ## Targets: the course, the slides, and itself

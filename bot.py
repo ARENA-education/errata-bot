@@ -107,6 +107,16 @@ MODEL = os.environ.get("ERRATA_BOT_MODEL", "opus")  # default; a thread can pick
 # Models a Slack user may pick for a thread ("@errata-bot use opus"); passed to `claude --model`.
 MODELS = [m.strip() for m in os.environ.get("ERRATA_BOT_MODELS", "haiku,sonnet,opus,fable").split(",") if m.strip()]
 MODEL_RE = re.compile(r"\b(?:use|with|switch to|model[:=]?)\s+(" + "|".join(map(re.escape, MODELS)) + r")\b", re.I)
+# Effort levels a Slack user may pick for a thread ("@errata-bot effort xhigh", "use low effort");
+# passed to `claude --effort`. Claude Code also has max, which is deliberately not offered.
+EFFORTS = ["low", "medium", "high", "xhigh"]
+EFFORT = os.environ.get("ERRATA_BOT_EFFORT", "high")  # default; a thread can pick another
+if EFFORT not in EFFORTS:
+    raise SystemExit(f"ERRATA_BOT_EFFORT must be one of {', '.join(EFFORTS)}, not {EFFORT!r}.")
+# "max" is matched only so that asking for it gets the highest offered level and a note.
+_LEVELS = "|".join(EFFORTS + ["max"])
+# A bare "low-effort fix" is prose, not a pick, so "<level> effort" needs "use", "with", "at" or "switch to".
+EFFORT_RE = re.compile(rf"\b(?:effort\s*[:=]?\s*({_LEVELS})|(?:use|with|at|switch to)\s+({_LEVELS})[- ]effort)\b", re.I)
 DAILY_CAP = int(os.environ.get("ERRATA_BOT_DAILY_CAP", "100"))
 DRY_RUN = os.environ.get("ERRATA_BOT_DRY_RUN", "").lower() == "true"
 IMAGE = os.environ.get("ERRATA_BOT_IMAGE", "errata-claude")
@@ -114,6 +124,8 @@ CLAUDE_TIMEOUT = 20 * 60
 # The model that attacks a code or test fix (adversarial.py). Sonnet by default: opus
 # found more, but used the subscription's weekly allowance too fast.
 ATTACK_MODEL = os.environ.get("ERRATA_BOT_ATTACK_MODEL", "sonnet")
+# Its effort; empty (the default) leaves it at Claude Code's default for that model.
+ATTACK_EFFORT = os.environ.get("ERRATA_BOT_ATTACK_EFFORT", "")
 
 
 @dataclass(frozen=True)
@@ -376,10 +388,12 @@ def on_request(client: SocketModeClient, req: SocketModeRequest) -> None:
 
 def run_claude(work: Path, prompt: str, name: str, session_dir: Path, prs: Path | None, model: str,
                resume: str = "", schema: str = "verdict.schema.json", workdir: str = "/work",
-               mounts: list[tuple[Path, str, bool]] = (), tools: str = "Read,Grep,Glob,Edit,Bash") -> str:
+               mounts: list[tuple[Path, str, bool]] = (), tools: str = "Read,Grep,Glob,Edit,Bash",
+               effort: str = "") -> str:
     """Run Claude Code in a throwaway container that sees only `work` (at `workdir`), this
     thread's session directory and any extra `mounts` (host path, container path,
-    read-only); with `resume`, continue that earlier conversation."""
+    read-only); with `resume`, continue that earlier conversation. An empty `effort`
+    leaves Claude Code's default."""
     schema = (HERE / schema).read_text()
     extra = [a for host, path, ro in mounts for a in ("-v", f"{host}:{path}{':ro' if ro else ''}")]
     uid, gid = os.getuid(), os.getgid()
@@ -401,7 +415,8 @@ def run_claude(work: Path, prompt: str, name: str, session_dir: Path, prs: Path 
         *(["-v", f"{prs}:/github:ro"] if prs else []),
         *extra,
         IMAGE,
-        "claude", "-p", "--model", model, *(["--resume", resume] if resume else []),
+        "claude", "-p", "--model", model, *(["--effort", effort] if effort else []),
+        *(["--resume", resume] if resume else []),
         # Bash is safe to grant only because the container holds no secret and has no network.
         "--tools", tools, "--permission-mode", "bypassPermissions",
         "--output-format", "json", "--json-schema", schema,
@@ -459,8 +474,8 @@ def model_name(out: dict, fallback: str) -> str:
     return re.sub(r"^([a-z]+)-(\d+)-(\d+)$", r"\1\2.\3", mid)  # opus-5-5 -> opus5.5
 
 
-def footer(model: str, out: dict, ctx: int, cost: float) -> str:
-    """`opus5.5 52k(45k⚡) ctx31k $0.06 5h12%↻2h13m 7d9%↻3d4h 24h7/100`, added by us, not Claude.
+def footer(model: str, effort: str, out: dict, ctx: int, cost: float) -> str:
+    """`opus5.5 high 52k(45k⚡) ctx31k $0.06 5h12%↻2h13m 7d9%↻3d4h 24h7/100`, added by us, not Claude.
     A usage window the API did not report (no utilization header) is left out."""
     u = out.get("usage", {})
     cached = u.get("cache_read_input_tokens") or 0
@@ -473,7 +488,7 @@ def footer(model: str, out: dict, ctx: int, cost: float) -> str:
         except (KeyError, TypeError, ValueError):
             pass
     acct = f"acct{auth_proxy.ACCOUNT + 1} " if auth_proxy.ACCOUNTS > 1 else ""
-    return (f"`{model_name(out, model)} {_k(total)}({_k(cached)}⚡) ctx{_k(ctx)} ${cost:.2f} {acct}"
+    return (f"`{model_name(out, model)} {effort} {_k(total)}({_k(cached)}⚡) ctx{_k(ctx)} ${cost:.2f} {acct}"
             f"{meters}24h{runs_today()}/{DAILY_CAP}`")
 
 
@@ -692,6 +707,14 @@ def handle(job: dict) -> str:
     if record.get("model", MODEL) != model:
         # Each model has its own prompt cache; resuming on another one still works, just uncached.
         log.info("thread %s switches to %s", thread_ts, model)
+    # Its effort likewise, capped below max: asking for max gets the highest offered level.
+    said = EFFORT_RE.search(job.get("text", ""))
+    asked = (said.group(1) or said.group(2)).lower() if said else ""
+    effort = EFFORTS[-1] if asked == "max" else asked or record.get("effort", EFFORT)
+    if effort not in EFFORTS:  # a stored level no longer offered
+        effort = EFFORT
+    if record.get("effort", EFFORT) != effort:
+        log.info("thread %s switches to %s effort", thread_ts, effort)
     permalink = eb.slack("chat.getPermalink", channel=channel, message_ts=thread_ts)["permalink"]
     mark("slack")
 
@@ -727,7 +750,7 @@ def handle(job: dict) -> str:
         if record.get("session_id"):
             new = eb.read_thread(channel, ts, thread_ts, after=record["last_ts"], images=images)
             raw = run_claude(course.work, follow_up_prompt(new, ws, bool(images)), name, session_dir, prs_dir, model,
-                             resume=record["session_id"], mounts=mounts)
+                             resume=record["session_id"], mounts=mounts, effort=effort)
             verdict = eb.normalise_verdict(raw, "see `journalctl -u errata-bot` on the server")
             if verdict["decision"] == "ERROR":  # lost or broken session: start this thread afresh
                 log.warning("resuming %s failed; running from scratch", record["session_id"])
@@ -747,7 +770,7 @@ def handle(job: dict) -> str:
             if images:
                 prompt += f"\n{IMAGES_NOTE}\n"
             prompt += f"\n<thread>\n{eb.read_thread(channel, ts, thread_ts, images=images)}</thread>\n"
-            raw = run_claude(course.work, prompt, name, session_dir, prs_dir, model, mounts=mounts)
+            raw = run_claude(course.work, prompt, name, session_dir, prs_dir, model, mounts=mounts, effort=effort)
             verdict = eb.normalise_verdict(raw, "see `journalctl -u errata-bot` on the server")
         mark("claude")
 
@@ -765,7 +788,8 @@ def handle(job: dict) -> str:
             try:
                 tested = adversarial.run(
                     work=course.work, orig=course.clean, run_dir=run_dir, name=name, verdict=verdict, raw=raw,
-                    model=model, attack_model=ATTACK_MODEL, image=IMAGE, here=HERE, session_dir=session_dir,
+                    model=model, attack_model=ATTACK_MODEL, effort=effort, attack_effort=ATTACK_EFFORT,
+                    image=IMAGE, here=HERE, session_dir=session_dir,
                     run_claude=lambda w, p, n, sd, m, **kw: run_claude(w, p, n, sd, None, m, **kw),
                     take_slot=take_slot,
                     changed_files=lambda: eb.changed_allowed_files(course.work, course.clean, course.t.allowed), log=log)
@@ -788,7 +812,7 @@ def handle(job: dict) -> str:
         cost = cost_total - (record.get("cost_total") or 0.0) if resumed else cost_total
         cost += tested.extra_cost if tested else 0.0
         if session_id and verdict["decision"] not in ("ERROR", "USAGE_LIMIT"):
-            record.update(session_id=session_id, last_ts=ts, model=model, cost_total=cost_total)
+            record.update(session_id=session_id, last_ts=ts, model=model, effort=effort, cost_total=cost_total)
             for n, w in ws.items():
                 state = record["targets"].setdefault(n, {})
                 state["comments_seen"] = sorted(set(state.get("comments_seen", [])) | set(w.comment_ids))
@@ -861,6 +885,10 @@ def handle(job: dict) -> str:
         text = eb.safe_mentions(verdict["slack_reply"], eb.thread_users(channel, ts, thread_ts))
         if model != MODEL:
             text += f"\n\n(Answered with {model}. Say \"use {MODEL}\" to switch back.)"
+        if asked == "max":
+            text += f"\n\n(max effort isn't offered, so this used {effort}. Say \"effort {EFFORT}\" to switch back.)"
+        elif effort != EFFORT:
+            text += f"\n\n(Answered at {effort} effort. Say \"effort {EFFORT}\" to switch back.)"
         for n, url in pushed.items():
             verb = "Updated the fix PR" if ws[n].pr_url else "Fix PR"
             text += (f"\n\n{verb}{'' if n == 'course' else ' on ' + ws[n].t.repo} "
@@ -870,7 +898,7 @@ def handle(job: dict) -> str:
         if tracked:
             text += f"\n\nTracked for a maintainer in {tracked}"
         if out:
-            text += "\n" + footer(model, out, context_size(session_dir, session_id) if session_id else 0, max(cost, 0.0))
+            text += "\n" + footer(model, effort, out, context_size(session_dir, session_id) if session_id else 0, max(cost, 0.0))
         reply(channel, thread_ts, text)
         mark("reply")
         try:
@@ -881,8 +909,9 @@ def handle(job: dict) -> str:
                      f"turns {out.get('num_turns')}, api-equivalent ${max(cost, 0.0):.3f} (thread ${out.get('total_cost_usd') or 0:.3f})")
         except (ValueError, AttributeError):
             spent = "usage unknown"
-        log.info("done %s: %s on %s; model %s; %s; plan usage %s; timings %s",
-                 ts, verdict["decision"], ",".join(pushed) or about.t.name, model, spent, auth_proxy.usage_summary(), timings)
+        log.info("done %s: %s on %s; model %s; effort %s; %s; plan usage %s; timings %s",
+                 ts, verdict["decision"], ",".join(pushed) or about.t.name, model, effort, spent,
+                 auth_proxy.usage_summary(), timings)
         # FIXED without a push only happens in a dry run: no PR, so no ✅.
         return "" if verdict["decision"] == "FIXED" and not pushed else OUTCOME.get(verdict["decision"], "")
     finally:
@@ -1067,9 +1096,10 @@ def main() -> None:
     client.socket_mode_request_listeners.append(on_request)
     client.connect()  # reconnects by itself if the connection drops
     invite_watch.start(STATE / "invite.json", " ".join(f"<@{u}>" for u in sorted(eb.MAINTAINERS)))
-    log.info("connected; mentions in %s -> %s (model %s, cap %d/24h%s)",
+    log.info("connected; mentions in %s -> %s (model %s, effort %s, cap %d/24h%s)",
              ",".join(sorted(ERRATA_CHANNELS)), ", ".join(f"{n}: {t.repo}" for n, t in TARGETS.items()),
-             f"{MODEL} of {','.join(MODELS)}", DAILY_CAP, ", DRY RUN" if DRY_RUN else "")
+             f"{MODEL} of {','.join(MODELS)}", f"{EFFORT} of {','.join(EFFORTS)}", DAILY_CAP,
+             ", DRY RUN" if DRY_RUN else "")
     threading.Event().wait()
 
 
