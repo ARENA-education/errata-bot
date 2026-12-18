@@ -36,6 +36,7 @@ the time Claude spends on the report.
 | `adversarial.py`, `attack.md`, `attack.schema.json` | The adversarial reviewer: a second Claude session that tries to break a code or test fix before the PR. |
 | `deploy/Dockerfile.claude` | The container Claude runs in: Claude Code, a shell, and CPU-only Python with the course's pinned packages and the GPT-2 tokenizer. No network. |
 | `invite_watch.py` | Warns in Slack before the public invite link runs out (see below). |
+| `model_watch.py` | Weekly: checks that OpenRouter still serves the models the course lists; posts and opens an issue if not (see below). |
 | `auth_proxy.py` | Forwards the container's API calls to api.anthropic.com over a unix socket, adding the real token, so the token never enters the container. |
 | `deploy/errata-bot.service`, `deploy/errata.slice` | systemd unit, and the 1 CPU / 2 GiB cap it runs under. |
 | `deploy/install.sh` | Installs or updates everything on the server. |
@@ -58,6 +59,10 @@ the course repo and is not wired up here.
 - The service and its containers share one CPU and 2 GiB of memory (`errata.slice`),
   so it cannot starve the proxy on the same machine. Jobs run one at a time.
 - At most 100 runs in any 24 hours (`ERRATA_BOT_DAILY_CAP`).
+- Once a week, if `ERRATA_MODEL_ALERT_CHANNEL` is set, `model_watch.py` reads the `models:` lists in the course's
+  `infrastructure/core/system_requirements.yaml` (on `main`) and OpenRouter's public model list. While any listed model
+  is gone, or ends within 45 days, one issue on the course repo lists them all (rewritten weekly, closed once all are
+  served); each time the list gains a model it posts in that channel, tagging `ERRATA_MODEL_ALERT_USER`.
 - Once a day (and shortly after start) it lists each target repo's closed PRs and adds :m: to the Slack thread named in the "Reported in Slack" line of every merged `errata-bot/` PR. Polling, not a webhook, as the bot has no public URL. The first run looks back over the last 500 closed PRs.
 - Model: `ERRATA_BOT_MODEL` (default opus). Anyone can pick another for a thread by saying
   "use sonnet" (or `haiku`, `fable`; see `ERRATA_BOT_MODELS`) when mentioning the bot; it sticks
