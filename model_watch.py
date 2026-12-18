@@ -8,12 +8,12 @@ no key), and finds each listed model that OpenRouter no longer serves, or will s
 `expiration_date`).
 
 While any model needs attention there is one open issue on the course repo listing them all, rewritten each week.
-When the list gains a model (or a model's problem changes), it posts in ALERT_CHANNEL tagging ALERT_USER, with a link
-to the issue. When nothing needs attention any more, it closes the issue. If a check keeps failing for a day (GitHub
-or OpenRouter unreachable), it says so in ALERT_CHANNEL once.
+When the list gains a model (or a model's problem changes), it posts in ALERT_CHANNEL (#errata-bot-test, where the
+autodeploy posts too), with a link to the issue; it tags no one. When nothing needs attention any more, it closes the
+issue. If a check keeps failing for a day (GitHub or OpenRouter unreachable), it says so in ALERT_CHANNEL once.
 
-Off unless ERRATA_MODEL_ALERT_CHANNEL is set. Reads one data file (as YAML data, never as code) and OpenRouter's
-public list; nothing here is passed to Claude.
+On by default; set ERRATA_MODEL_ALERT_CHANNEL to another channel, or to nothing to turn it off. Reads one data file
+(as YAML data, never as code) and OpenRouter's public list; nothing here is passed to Claude.
 """
 import base64
 import datetime as dt
@@ -32,8 +32,7 @@ import errata_bot as eb
 
 log = logging.getLogger("errata-bot.models")
 
-ALERT_CHANNEL = os.environ.get("ERRATA_MODEL_ALERT_CHANNEL", "").strip()
-ALERT_USER = os.environ.get("ERRATA_MODEL_ALERT_USER", "").strip()  # a Slack member id (U...), tagged in each post
+ALERT_CHANNEL = os.environ.get("ERRATA_MODEL_ALERT_CHANNEL", "#errata-bot-test").strip()  # empty: off
 WARN_DAYS = int(os.environ.get("ERRATA_MODEL_WARN_DAYS", "45") or 45)  # same window as arena_lib's
 REQUIREMENTS = "infrastructure/core/system_requirements.yaml"
 OPENROUTER_MODELS = "https://openrouter.ai/api/v1/models"
@@ -129,11 +128,10 @@ def run_once(state: dict, repo: str, gh: Callable, post: Callable[[str], None], 
         issue = gh("POST", f"/repos/{repo}/issues", {"title": ISSUE_TITLE, "body": body})
     new = {m: p for m, p in problems.items() if state.get("reported", {}).get(m) != p}
     if new:
-        tag = f"<@{ALERT_USER}> " if ALERT_USER else ""
         lines = "\n".join(f"• `{m}`: {p} ({', '.join(used[m])})" for m, p in sorted(new.items()))
         more = len(problems) - len(new)
         many = len(new) > 1
-        post(f"{tag}:warning: The weekly model check found {len(new)} {'models' if many else 'model'} the course "
+        post(f":warning: The weekly model check found {len(new)} {'models' if many else 'model'} the course "
              f"calls that {'are' if many else 'is'} going away:\n{lines}\n"
              f"{f'({more} more already reported.) ' if more else ''}"
              f"All of them, with what to do: <{issue['html_url']}|{repo}#{issue['number']}>")
@@ -161,8 +159,7 @@ def loop(state_file: Path, repo: str, gh: Callable, post: Callable[[str], None])
                 failing_since = failing_since or time.time()
                 if not failure_posted and time.time() - failing_since >= FAILURE_ALERT_AFTER:
                     try:
-                        tag = f"<@{ALERT_USER}> " if ALERT_USER else ""
-                        post(f"{tag}The weekly model check has been failing for a day, so it can't say whether the "
+                        post(f"The weekly model check has been failing for a day, so it can't say whether the "
                              f"course's models are still served. Last error: `{type(e).__name__}: {str(e)[:300]}` "
                              "(full log: `journalctl -u errata-bot` on the server).")
                         failure_posted = True
@@ -176,8 +173,6 @@ def start(state_file: Path, repo: str, github: Callable, app_token: Callable[[st
     bot.py's: each call gets a fresh token limited to `repo`."""
     if not ALERT_CHANNEL:
         return
-    if not ALERT_USER:
-        log.warning("ERRATA_MODEL_ALERT_USER is unset: model alerts will tag no one")
 
     def gh(method: str, path: str, body: dict | None = None):
         return github(method, path, app_token(repo), body)
