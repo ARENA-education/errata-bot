@@ -951,9 +951,19 @@ def push_and_open_pr(t: Target, clean: Path, changed: list[str], verdict: dict, 
     bot_login = f"{app['slug']}[bot]"
     bot_id = github("GET", f"/users/{urllib.request.quote(bot_login)}", token)["id"]
 
+    ident = ["-c", f"user.name={bot_login}", "-c", f"user.email={bot_id}+{bot_login}@users.noreply.github.com"]
     git("add", "--", *changed, cwd=clean)
-    git("-c", f"user.name={bot_login}", "-c", f"user.email={bot_id}+{bot_login}@users.noreply.github.com",
-        "commit", "-q", "-m", title, cwd=clean)
+    git(*ident, "commit", "-q", "-m", title, cwd=clean)
+    if not pr_url:
+        # A new branch built on a main that has moved since the run started looks, to GitHub, like it
+        # reverts what landed meanwhile. If that touched .github/workflows/ the push is refused (the app
+        # has no `workflows` permission). So put the commit on the current main first.
+        git("fetch", "-q", "origin", "+refs/heads/main:refs/remotes/origin/main", cwd=clean, token=token)
+        try:
+            git(*ident, "rebase", "-q", "origin/main", cwd=clean, token=token)
+        except RuntimeError as e:  # conflicts with what landed: push on the old base as before
+            subprocess.run(["git", "rebase", "--abort"], cwd=clean, capture_output=True)
+            log.warning("rebasing %s onto the current main failed, pushing on the old base: %s", branch, e)
     git("push", "-q", f"https://github.com/{t.repo}.git", f"HEAD:refs/heads/{branch}", cwd=clean, token=token)
     if pr_url:
         return pr_url
