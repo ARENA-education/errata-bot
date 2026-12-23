@@ -453,24 +453,23 @@ def runs_today() -> int:
         return 0
 
 
-def context_size(session_dir: Path, session_id: str) -> int:
-    """Tokens in the conversation at its latest API call, from the saved session."""
+def latest_call(session_dir: Path, session_id: str) -> tuple[str, int]:
+    """The full model id of the conversation's latest API call and its size in tokens, from
+    the saved session. Not from the result's modelUsage: like total_cost_usd, that covers the
+    whole session, so after a model switch it can still be mostly the old model."""
     for f in session_dir.glob(f"projects/*/{session_id}.jsonl"):
         for line in reversed(f.read_text(errors="replace").splitlines()):
             if '"type":"assistant"' in line:
-                u = json.loads(line).get("message", {}).get("usage", {})
-                return sum(u.get(k) or 0 for k in ("input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"))
-    return 0
+                msg = json.loads(line).get("message", {})
+                if msg.get("model") == "<synthetic>":  # written by Claude Code, not an API call
+                    continue
+                u = msg.get("usage", {})
+                return msg.get("model") or "", sum(u.get(k) or 0 for k in ("input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"))
+    return "", 0
 
 
-def model_name(out: dict, fallback: str) -> str:
-    """The model that did the run, e.g. `opus5.5`, from the result's modelUsage (keyed by
-    full model id). Claude Code also makes small side calls on another model, so take the
-    one that wrote the most output."""
-    mu = out.get("modelUsage") or {}
-    if not mu:
-        return fallback
-    mid = max(mu, key=lambda m: (mu[m] or {}).get("outputTokens") or 0)
+def model_name(mid: str) -> str:
+    """A full model id as the footer shows it, e.g. `opus5.5`."""
     mid = re.sub(r"-\d{8}$", "", mid.removeprefix("claude-"))  # drop a date suffix
     return re.sub(r"^([a-z]+)-(\d+)-(\d+)$", r"\1\2.\3", mid)  # opus-5-5 -> opus5.5
 
@@ -489,7 +488,7 @@ def footer(model: str, effort: str, out: dict, ctx: int, cost: float) -> str:
         except (KeyError, TypeError, ValueError):
             pass
     acct = f"acct{auth_proxy.ACCOUNT + 1} " if auth_proxy.ACCOUNTS > 1 else ""
-    return (f"`{model_name(out, model)} {effort} {_k(total)}({_k(cached)}⚡) ctx{_k(ctx)} ${cost:.2f} {acct}"
+    return (f"`{model_name(model)} {effort} {_k(total)}({_k(cached)}⚡) ctx{_k(ctx)} ${cost:.2f} {acct}"
             f"{meters}24h{runs_today()}/{DAILY_CAP}`")
 
 
@@ -899,7 +898,8 @@ def handle(job: dict) -> str:
         if tracked:
             text += f"\n\nTracked for a maintainer in {tracked}"
         if out:
-            text += "\n" + footer(model, effort, out, context_size(session_dir, session_id) if session_id else 0, max(cost, 0.0))
+            used, ctx = latest_call(session_dir, session_id) if session_id else ("", 0)
+            text += "\n" + footer(used or model, effort, out, ctx, max(cost, 0.0))
         reply(channel, thread_ts, text)
         mark("reply")
         try:
