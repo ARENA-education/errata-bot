@@ -166,8 +166,6 @@ has moved, waits for any run in progress, runs `install.sh` and posts the new co
 `#errata-bot-test`. So merging to `main` deploys it.
 Each finished job logs its stage timings to the journal.
 
-## Reuse
+## Licence
 
-The ARENA maintainers welcome reuse of this codebase, with attribution to ARENA
-(ARENA-education/errata-bot). The code was written largely by Claude. This is a
-statement of intent, not a formal license; see the maintainers' note in the PR.
+[MIT](LICENSE), like `arena-slides` and `liveplot`: reuse it as you like, and keep the copyright notice. Claude wrote most of the code.
