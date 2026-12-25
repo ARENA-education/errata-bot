@@ -32,6 +32,8 @@ from pathlib import Path
 MAX_ROUNDS = 3
 MAX_CASES = 60
 CASE_TIMEOUT = 90  # seconds per case
+MAX_SECONDS = 3600  # for all rounds of one fix: the others are waiting
+TOO_LATE = "stopped early: testing took over an hour"
 CASE_NAME = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.-]{0,80}\.py$")
 OUTPUT_TAIL = 2500  # characters of each case's output kept
 
@@ -84,16 +86,24 @@ class Result:
         return bool(self.cases) and not self.problems and not self.note
 
 
-def safe_read(path: Path, limit: int = 1_000_000) -> str:
-    """Read a regular file the reviewer wrote, never following a symlink or blocking on a FIFO."""
+def safe_read(path: Path, limit: int = 1_000_000, end: bool = False) -> str:
+    """Read the start (or `end`) of a regular file the container wrote, never following a symlink or blocking on a FIFO."""
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     try:
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
             raise OSError("not a regular file")
         with os.fdopen(fd, "rb", closefd=False) as f:
+            f.seek(max(0, info.st_size - limit) if end else 0)
             return f.read(limit).decode(errors="replace")
     finally:
         os.close(fd)
+
+
+def run_capped(cmd: list[str], keep: str = "head -c 5000000; cat > /dev/null", **kw) -> subprocess.CompletedProcess:
+    """subprocess.run, with only the start of what `cmd` prints (or what `keep` leaves of it): a container can print without end."""
+    cap = f'exec "$@" > >({keep}) 2> >(head -c 20000 >&2; cat > /dev/null)'
+    return subprocess.run(["bash", "-c", cap, "bash", *cmd], capture_output=True, text=True, errors="replace", **kw)
 
 
 def parse_case(path: Path) -> Case | None:
@@ -114,27 +124,28 @@ def parse_case(path: Path) -> Case | None:
 def load_cases(adv: Path) -> list[Case]:
     cases = []
     d = adv / "cases"
-    for p in sorted(d.glob("*.py")) if d.is_dir() and not d.is_symlink() else []:
+    for p in sorted(d.glob("*.py"))[:MAX_CASES] if d.is_dir() and not d.is_symlink() else []:
         if CASE_NAME.match(p.name) and p.is_file() and not p.is_symlink():
             c = parse_case(p)
             if c:
                 cases.append(c)
-    return cases[:MAX_CASES]
+    return cases
 
 
 def run_case(image: str, tree: Path, adv: Path, case: str, name: str) -> tuple[int | None, float, str]:
     """Run one case in a throwaway container; return (exit code or None on timeout, seconds, output tail)."""
     cmd = [
-        "docker", "run", "--rm", "--name", name,
+        "docker", "run", "--rm", "--name", name, "--log-driver", "none",
         "--cgroup-parent", "errata.slice", "--cpus", "1", "--memory", "1536m", "--pids-limit", "256",
         "--network", "none", "--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
         "--user", "65534:65534", "--tmpfs", "/tmp:size=256m", "-e", "HOME=/tmp",
         "-v", f"{tree}:/repo:ro", "-v", f"{adv}:/adv:ro", "-w", "/repo",
-        "--entrypoint", "python", image, "/adv/run_case.py", f"/adv/cases/{case}",
+        # `-u` and `2>&1`: else a case's prints come after its error message.
+        "--entrypoint", "bash", image, "-c", 'exec python -u /adv/run_case.py "$0" 2>&1', f"/adv/cases/{case}",
     ]
     t0 = time.monotonic()
     try:
-        p = subprocess.run(cmd, capture_output=True, text=True, errors="replace", timeout=CASE_TIMEOUT + 30)
+        p = run_capped(cmd, "tail -c 20000", timeout=CASE_TIMEOUT + 30)
     except subprocess.TimeoutExpired:
         subprocess.run(["docker", "kill", name], capture_output=True)
         return None, round(time.monotonic() - t0, 1), ""
@@ -145,9 +156,12 @@ def run_case(image: str, tree: Path, adv: Path, case: str, name: str) -> tuple[i
     return p.returncode, secs, out[-OUTPUT_TAIL:]
 
 
-def run_all(image: str, tree: Path, adv: Path, name: str, log) -> list[Case]:
+def run_all(image: str, tree: Path, adv: Path, name: str, log, deadline: float) -> list[Case]:
     cases = load_cases(adv)
     for i, c in enumerate(cases):
+        if time.monotonic() > deadline:
+            cases = cases[:i]
+            break
         c.exit, c.seconds, c.output = run_case(image, tree, adv, c.name, f"{name}-case{i}")
     log.info("adversarial cases: %d run, %d problem(s)", len(cases), sum(1 for c in cases if c.problem()))
     return cases
@@ -219,13 +233,13 @@ def diff_of(orig: Path, work: Path, changed: list[str]) -> str:
     return "".join(out)
 
 
-def run(*, work: Path, orig: Path, run_dir: Path, name: str, verdict: dict, raw: str, model: str,
+def run(*, work: Path, orig: Path, before: Path, run_dir: Path, name: str, verdict: dict, raw: str, model: str,
         attack_model: str, image: str, here: Path, session_dir: Path, run_claude, take_slot, changed_files, log,
         effort: str = "", attack_effort: str = "") -> Result:
     """Attack, run, revise, repeat. `run_claude(work, prompt, name, session_dir, model, resume=, schema=,
     workdir=, mounts=, effort=)` runs one Claude session (the fixer's at `effort`, the attacker's at
     `attack_effort`; empty means Claude Code's default); `take_slot()` charges one run to the daily cap;
-    `changed_files()` lists the files the fix changes."""
+    `changed_files()` lists the files the fix changes. `before` is main; on a follow-up, `orig` is the PR as it was."""
     res = Result()
     adv, attack_in = run_dir / "adv", run_dir / "attack-in"
     attack_session = run_dir / "attack-session"
@@ -239,7 +253,11 @@ def run(*, work: Path, orig: Path, run_dir: Path, name: str, verdict: dict, raw:
     def write_diff():
         (attack_in / "fix.diff").write_text(diff_of(orig, work, changed_files())[:300_000])
 
+    deadline = time.monotonic() + MAX_SECONDS
     for round_no in range(1, MAX_ROUNDS + 1):
+        if time.monotonic() > deadline:
+            res.note = TOO_LATE
+            break
         if not take_slot():
             res.note = "stopped early: the bot's daily run cap was reached"
             break
@@ -262,17 +280,21 @@ def run(*, work: Path, orig: Path, run_dir: Path, name: str, verdict: dict, raw:
             res.note = "the reviewer did not produce runnable cases" + (f" ({summary[:200]})" if summary else "")
             res.rounds.append(f"Round {round_no}: no runnable cases were produced.")
             break
-        res.cases = run_all(image, work, adv, name, log)
+        res.cases = run_all(image, work, adv, name, log, deadline)
         bad = res.problems
         res.rounds.append(f"Round {round_no}: the reviewer wrote {len(res.cases)} case(s); {len(bad)} problem(s)."
                           + (f" Reviewer: {summary[:600]}" if summary else ""))
-        if not bad:
+        if time.monotonic() > deadline:
+            res.note = TOO_LATE
+        if not bad or res.note:
             break
         if round_no == MAX_ROUNDS:
             break
         if not take_slot():
             res.note = "stopped early: the bot's daily run cap was reached"
             break
+        kept = run_dir / f"before-revise{round_no}"
+        subprocess.run(["cp", "-a", str(work), str(kept)], check=True)
         raw_f = run_claude(work, revise_prompt(round_no, res.cases, summary), f"{name}-revise{round_no}", session_dir,
                            model, resume=fixer_id, mounts=[(work, "/repo", False), (adv, "/adv", True)], effort=effort)
         out_f = _json(raw_f)
@@ -281,6 +303,8 @@ def run(*, work: Path, orig: Path, run_dir: Path, name: str, verdict: dict, raw:
             res.note = "the fixer did not return a revised fix" + (f" (it decided {v.get('decision')})" if isinstance(v, dict) else "")
             if isinstance(v, dict) and v.get("decision"):
                 res.verdict, res.raw = v, raw_f
+            work.rename(run_dir / "half-done")  # it may have been cut off in the middle of an edit:
+            kept.rename(work)  # the PR gets the version the cases ran on
             break
         res.verdict, res.raw, verdict = v, raw_f, v
         fixer_id = out_f.get("session_id") or fixer_id
@@ -291,9 +315,9 @@ def run(*, work: Path, orig: Path, run_dir: Path, name: str, verdict: dict, raw:
     except OSError:
         pass
     # The "before" column: the cases that should be caught, against the files before the fix.
-    for i, c in enumerate(res.cases):
+    for i, c in enumerate(c for c in res.cases if time.monotonic() < deadline):
         if c.expect == "fail":
-            e, s, o = run_case(image, orig, adv, c.name, f"{name}-before{i}")
+            e, s, o = run_case(image, before, adv, c.name, f"{name}-before{i}")
             c.before = {"exit": e, "seconds": s, "output": o}
     return res
 
@@ -323,8 +347,8 @@ def slack_summary(res: Result) -> str:
     caught_before = sum(1 for c in res.cases if c.expect == "fail" and c.before and c.before.get("exit") == 0)
     if res.ok:
         s = (f"Tested against {n} adversarial cases ({good} correct solutions, {bad} wrong ones) over {rounds} "
-             f"round{'s' * (rounds > 1)}: every correct solution passes and every wrong one is caught with a message "
-             "that names the problem.")
+             f"round{'s' * (rounds > 1)}: every correct solution passes and every wrong one is caught"
+             + " with a message that names the problem" * all(c.message for c in res.cases if c.expect == "fail") + ".")
     else:
         probs = res.problems
         s = (f"⚠️ Tested against {n} adversarial cases over {rounds} round{'s' * (rounds > 1)}, and {len(probs)} "
@@ -393,14 +417,14 @@ def certificate(res: Result, attack_model: str) -> list[str]:
         fs, fo = _fence(src), _fence(out)
         b = (f"<details><summary>{'✅' if not c.problem() else '❌'} <code>{c.name}</code>: {c.what or ''} "
              f"(should {'pass' if c.expect == 'pass' else 'be caught'}; {_status(c)}, {c.seconds}s)</summary>\n\n"
-             + (f"Required in the message: {', '.join(repr(k) for k in c.message)}\n\n" if c.message else "")
-             + f"{fs}python\n{src}\n{fs}\n\nOutput with the fix (exit {c.exit}):\n{fo}\n{out}\n{fo}\n")
+             + (f"Required in the message: {', '.join(repr(k) for k in c.message)}\n\n" if c.message else "")).replace("@", "@\u200b")
+        b += f"{fs}python\n{src}\n{fs}\n\nOutput with the fix (exit {c.exit}):\n{fo}\n{out}\n{fo}\n"
         if c.before:
             bo = (c.before.get("output") or "").strip() or "(no output)"
             fb = _fence(bo)
             b += f"\nOutput before the fix (exit {c.before.get('exit')}):\n{fb}\n{bo[-1200:]}\n{fb}\n"
         blocks.append(b + "</details>\n")
-    comments, cur = [], "\n".join(head) + "\n\n"
+    comments, cur = [], "\n".join(head).replace("@", "@\u200b") + "\n\n"  # the reviewer's words: notify nobody
     for b in blocks:
         if len(cur) + len(b) > 60_000:
             comments.append(cur)

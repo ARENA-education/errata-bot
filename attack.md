@@ -15,7 +15,12 @@ or exercise code in a master file. A good fix means that, for the exercise it to
 
 ## What you have
 
-- `/repo`: the repository **with the fix applied** (read-only).
+- `/repo`: the repository **with the fix applied** (read-only). Its generated files
+  (`solutions.py`, notebooks) still hold the old code, and many tests compare with
+  `solutions`. If the fix changes a master, let the runner work in a rebuilt copy: copy
+  `/repo` to `/tmp/repo` (replacing an earlier copy) and run, in its
+  `infrastructure/core`, `python main.py --chapters=1.3.2 --verbose=false` (for
+  `master_1_3_2.py`; about a second) with the output captured.
 - `/orig`: the same files **before the fix** (read-only), for comparison.
 - `/attack-in/fix.diff`: the diff of the fix. The fixer's summary and test plan are at
   the end of this prompt. You don't see the Slack thread or the fixer's reasoning.

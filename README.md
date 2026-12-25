@@ -7,11 +7,12 @@ course repo (`GH_REPO`, normally `ARENA-education/ARENA_materials`). Mention
 it again in the same thread to continue the conversation: it sees the whole thread,
 including its own earlier replies, and a requested change is added to the same PR.
 
-It only ever acts when mentioned, and it only ever reads the thread it was mentioned in.
+Apart from the scheduled checks below, it only acts when mentioned, and it only ever reads the
+thread it was mentioned in.
 
 ## How it works
 
-`bot.py` runs as a service on the arena-proxy server:
+`bot.py` runs as a service on a small server of its own:
 
 ```
 @errata-bot in #errata
@@ -42,22 +43,21 @@ the time Claude spends on the report.
 | `deploy/install.sh` | Installs or updates everything on the server. |
 | `deploy/errata-bot.env.example` | The configuration file, annotated. |
 | `deploy/slack-manifest.yml` | The Slack app definition. |
-
-`legacy/github-actions-errata-bot.yml` is an older GitHub Actions version of the same
-job (much slower: it boots a VM per run), kept for reference. It ran as a workflow inside
-the course repo and is not wired up here.
+| `tests/` | `python -m pytest tests/`, with stand-ins for Slack, GitHub and Claude. Needs only pytest. |
 
 ## What it can and cannot do
 
 - It cannot write to `main`. Pushes use the errata-bot GitHub App, which is not on the
   `protect_main` ruleset's bypass list. **Never add it to that list**, and never swap
   in the `ARENA-workflow` app, which is on it.
-- It can only change `master_*.py`, `tests.py` and `utils.py`. Any other edit is
-  dropped before the commit.
-- Claude runs in a container that sees only a copy of the files and its own login,
-  with file tools only (no shell). It never sees the Slack or GitHub credentials.
-- The service and its containers share one CPU and 2 GiB of memory (`errata.slice`),
-  so it cannot starve the proxy on the same machine. Jobs run one at a time.
+- In the course repo it can change any file that is already there, except dotfiles (`.github/`
+  and so on) and `infrastructure/core/`. Any other edit, and any new, deleted or renamed file,
+  is dropped before the commit. So a PR can touch `install.sh`, `requirements.txt` or `arena_lib/`:
+  look at its list of files.
+- Claude has a shell, in a container without network that sees only copies of the files and a
+  placeholder login. It never sees the Slack, GitHub or Claude credentials.
+- The service and its containers share one CPU and 2 GiB of memory (`errata.slice`). Jobs run
+  one at a time.
 - At most 100 runs in any 24 hours (`ERRATA_BOT_DAILY_CAP`).
 - Once a week `model_watch.py` reads the `models:` lists in the course's `infrastructure/core/system_requirements.yaml`
   (on `main`) and OpenRouter's public model list. While any listed model is gone, or ends within 45 days, one issue on
@@ -120,7 +120,7 @@ to add you image seeing capabilities") is `ERRATA_BOT_SELF_REPO` (e.g.
 updates a `[errata-bot][self]` PR.
 
 - It can only change existing top-level `*.py`, `*.md` and `*.json` files. `deploy/`
-  (which runs as root), `legacy/` and dotfiles such as `.github/` are always blocked.
+  (which runs as root) and dotfiles such as `.github/` are always blocked.
   What it can't change (a Slack scope in `deploy/slack-manifest.yml`, the Dockerfile,
   `install.sh`) it lists in the PR and the reply for a maintainer to do; if it can do
   nothing, it files an issue on the bot's repo.
@@ -157,17 +157,19 @@ limit resets.
 ## Setup
 
 1. **GitHub App.** Organisation settings > Developer settings > GitHub Apps > New.
-   Untick Webhook > Active; repository permissions Contents: Read and write, Pull
+   Untick Webhook > Active; repository permissions Contents, Issues and Pull
    requests: Read and write; install on the repository only (plus the slides and the bot's own
    repos, for those targets). Note its Client ID and
    generate a private key.
 2. **Slack app.** api.slack.com/apps > Create New App > From a manifest; paste
    `deploy/slack-manifest.yml`. Generate an app-level token with `connections:write`
    (Basic Information > App-Level Tokens), install the app, and note the bot token
-   (OAuth & Permissions). `/invite @errata-bot` in each channel listed in `ERRATA_CHANNELS`.
+   (OAuth & Permissions). `/invite @errata-bot` in each channel listed in `ERRATA_CHANNELS`,
+   and in `#errata-bot-test` (`ERRATA_MODEL_ALERT_CHANNEL`).
 3. **Claude token.** Logged in to Claude Code as the account that should pay, run
    `claude setup-token`.
-4. **Install** (as root on the server, from a checkout of the repo):
+4. **Install** (as root on a Linux server with systemd, Docker and `python3-venv`, from a
+   checkout of the repo):
 
    ```bash
    deploy/install.sh
@@ -184,9 +186,10 @@ limit resets.
 5. Start with `ERRATA_BOT_DRY_RUN=true` in the env file (replies, no PRs); remove it
    and `systemctl restart errata-bot` once the replies look right.
 
-To update the code later, pull and re-run `install.sh`; it restarts the service. On the
-arena-proxy server this is automatic: a systemd timer (`errata-bot-autodeploy.timer`,
-script `/usr/local/sbin/errata-bot-autodeploy`) checks `main` every 2 minutes and, when it
-has moved, waits for any run in progress, runs `install.sh` and posts the new commits in
-`#errata-bot-test`. So merging to `main` deploys it.
+To update the code later, pull and re-run `install.sh`; it restarts the service. A restart
+first answers the mentions already taken, which can take up to an hour. On our
+server this is automatic: a systemd timer (`errata-bot-autodeploy.timer`, script
+`/usr/local/sbin/errata-bot-autodeploy`; both exist only there, not in this repo) checks
+`main` every 2 minutes and, when it has moved, waits for any run in progress, runs
+`install.sh` and posts the new commits in `#errata-bot-test`. So merging to `main` deploys it.
 Each finished job logs its stage timings to the journal.

@@ -3,9 +3,9 @@ Anthropic API forwarder for errata-bot's Claude container.
 
 Claude runs with a shell, on untrusted input, so its container must hold nothing worth
 stealing. It runs with `--network none` and a placeholder login; the only way out is a
-unix socket mounted from the host, which this module serves. Each request is forwarded
-to api.anthropic.com (and nowhere else) with the real CLAUDE_CODE_OAUTH_TOKEN swapped
-in, so the token never enters the container.
+unix socket mounted from the host, which this module serves. Claude Code's requests are
+forwarded to api.anthropic.com (and nowhere else) with the real CLAUDE_CODE_OAUTH_TOKEN
+swapped in, so the token never enters the container. All other requests are refused.
 
 Fallback: with several subscription tokens (CLAUDE_CODE_OAUTH_TOKEN, then those in
 CLAUDE_CODE_OAUTH_TOKEN_FALLBACK), a request that hits a subscription's usage limit is
@@ -30,6 +30,9 @@ from pathlib import Path
 log = logging.getLogger("errata-bot.auth")
 
 UPSTREAM = "api.anthropic.com"
+PATHS = {"/v1/messages", "/v1/messages/count_tokens"}  # all that Claude Code needs
+MAX_BODY = 40_000_000  # bytes; the API refuses more than 32 MB
+_slots = threading.Semaphore(4)  # requests at a time: they are held in the bot's memory
 # The container sends this instead of a real token; it is not a secret.
 PLACEHOLDER = "errata-placeholder-token"
 # Headers that describe one hop, not the request; never forwarded.
@@ -73,10 +76,19 @@ class _Handler(BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):  # quiet: one line per request below instead
         pass
 
-    def _forward(self):
-        global USAGE, ACCOUNT
+    def _check(self):
         length = int(self.headers.get("Content-Length") or 0)
-        body = self.rfile.read(length) if length else None
+        path = self.path.split("?")[0]
+        if self.command != "POST" or path not in PATHS or not 0 < length <= MAX_BODY:
+            log.warning("refused %s %.100r (%d bytes)", self.command, path, length)
+            return self.send_error(403)
+        with _slots:
+            body = self.rfile.read(length)
+            self.connection.send(b"")  # fails if the container is gone: its requests must not hold up the next one's
+            self._forward(body)
+
+    def _forward(self, body: bytes):
+        global USAGE, ACCOUNT
         headers = {k: v for k, v in self.headers.items() if k.lower() not in HOP}
         # Replace whatever credential the container sent with the real one.
         for k in list(headers):
@@ -139,7 +151,7 @@ class _Handler(BaseHTTPRequestHandler):
             self.wfile.flush()
         self.wfile.write(b"0\r\n\r\n")
 
-    do_GET = do_POST = do_PUT = do_PATCH = do_DELETE = do_HEAD = _forward
+    do_GET = do_POST = do_PUT = do_PATCH = do_DELETE = do_HEAD = _check
 
 
 class _Server(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
@@ -149,6 +161,11 @@ class _Server(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
         # BaseHTTPRequestHandler wants a (host, port) client address; a unix socket has none.
         sock, _ = super().get_request()
         return sock, ("container", 0)
+
+    def verify_request(self, request, client_address):
+        # Each connection takes a thread, and once the container has opened about a thousand,
+        # the bot can start nothing more, not even `docker kill`.
+        return threading.active_count() < 100
 
 
 def tokens_from_env() -> list[str]:

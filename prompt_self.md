@@ -20,19 +20,21 @@ is right and say plainly in `pr_summary` what a reviewer should check.
 - `adversarial.py`, `attack.md`, `attack.schema.json`: the adversarial reviewer of course
   code and test fixes.
 - `auth_proxy.py`: forwards the container's API calls, adding the real token.
+- `invite_watch.py`, `model_watch.py`: warn in Slack before the public invite link, or a
+  model the course calls, stops working.
 - `prompt.md` (the course, and choosing a repository), `prompt_self.md` (this section)
   and `prompt_slides.md` (the slides): what Claude is told; the last two are appended to
   the first when their repository is enabled. The targets themselves are the `ALL` table
   in `bot.py`.
 - `verdict.schema.json`: the shape of Claude's answer.
 - `README.md`: setup and behaviour, for maintainers.
-- `deploy/` (install script, systemd unit, Dockerfile, env example, Slack manifest) and
-  `legacy/`: you may read them, but you cannot change them.
+- `deploy/` (install script, systemd unit, Dockerfile, env example, Slack manifest): you may
+  read it, but you cannot change it.
 
 ## /bot: what you can change
 
 Only existing top-level `*.py`, `*.md` and `*.json` files. Edits to anything else
-(`deploy/`, `legacy/`, dotfiles such as `.github/`, files in subdirectories) are
+(`deploy/`, dotfiles such as `.github/`, files in subdirectories) are
 discarded, and you cannot create, delete or rename files. If the right fix needs any
 of that (for example a change to `deploy/install.sh`), decide `NEEDS_HUMAN` and say
 exactly what is needed.
