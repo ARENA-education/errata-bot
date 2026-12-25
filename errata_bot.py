@@ -222,9 +222,9 @@ def thread_users(channel: str, ts: str, thread_ts: str) -> set[str]:
 
 
 def safe_mentions(text: str, allowed: set[str]) -> str:
-    """Keep <@U...> tags only for people in the thread; drop @channel/@here/@everyone/groups."""
-    text = re.sub(r"<!(?:channel|here|everyone|subteam\^)[^>]*>", "", text)
-    return re.sub(r"<@([A-Z0-9]+)(?:\|[^>]*)?>", lambda m: m.group(0) if m.group(1) in allowed else m.group(1), text)
+    """Keep <@U...> tags only for people in the thread; show all others (@channel, groups, ...) as plain text."""
+    # Not deleted: what is left of <!chan<!here>nel> would be a tag again.
+    return re.sub(rf"<(?=[!@])(?!@(?:{'|'.join(allowed)})[|>])", "&lt;", text)
 
 
 def cmd_reply(args):
@@ -287,7 +287,8 @@ def normalise_verdict(raw: str, log_hint: str) -> dict:
             }
         print(f"Claude did not return a verdict: {message!r}", file=sys.stderr)
 
-    return {k: TOKEN_RE.sub("[redacted]", v) if isinstance(v, str) else v for k, v in verdict.items()}
+    # As in verdict.schema.json: only strings and integers. Slack takes about 40,000 characters and GitHub 65,536.
+    return {k: TOKEN_RE.sub("[redacted]", v[:60_000]) if isinstance(v, str) else v for k, v in verdict.items() if isinstance(v, (str, int))}
 
 
 # ---------------------------------------------------------------------------- apply
@@ -300,7 +301,7 @@ def changed_allowed_files(work: Path, clean: Path, is_allowed=allowed) -> list[s
         ["git", "-C", str(clean), "ls-files", "-z"], check=True, capture_output=True
     ).stdout.decode().split("\0")
     root = os.path.realpath(work)
-    changed = []
+    changed, grown = [], 0
     for rel in tracked:
         if not is_allowed(rel):
             continue
@@ -309,6 +310,9 @@ def changed_allowed_files(work: Path, clean: Path, is_allowed=allowed) -> list[s
         # (say a directory -> /etc). Only read a file that really lives inside `work`.
         if os.path.realpath(src) != os.path.join(root, rel) or not src.is_file():
             continue  # deleted or replaced by a link: ignore, the original stays
+        grown += max(0, src.stat().st_size - (clean / rel).stat().st_size)
+        if grown > 1_000_000:  # compiling them for the build check can take 700 times that in memory
+            raise RuntimeError(f"Refusing to continue: the files have grown by more than 1 MB in all, the last one {rel}.")
         data = src.read_bytes()
         if data != (clean / rel).read_bytes():
             if TOKEN_RE.search(data.decode("utf-8", errors="replace")):
@@ -326,6 +330,7 @@ def parse_check(clean: Path, masters: list[str]) -> str:
             cwd=clean / "infrastructure" / "core",
             capture_output=True,
             text=True,
+            timeout=300,
         )
         out = proc.stdout + proc.stderr
         # main.py catches per-section errors and still exits 0 (see generate_master.sh).
@@ -333,6 +338,17 @@ def parse_check(clean: Path, masters: list[str]) -> str:
             print(out)
             return section
     return ""
+
+
+def in_child(check: str, clean: Path, changed: list[str]) -> str:
+    """Run self_check or tex_check (below) in a process of its own, with a time limit."""
+    code = "import sys, pathlib, errata_bot as eb; print(getattr(eb, sys.argv[1])(pathlib.Path(sys.argv[2]), sys.argv[3:]), end='')"
+    proc = subprocess.run([sys.executable, "-c", code, check, str(clean), *changed], cwd=Path(__file__).parent,
+                          capture_output=True, text=True, timeout=300)
+    if proc.returncode != 0:
+        print(f"{check} exited {proc.returncode}: {proc.stderr}")
+        return f"{', '.join(changed)} (the check crashed)"
+    return proc.stdout
 
 
 def self_check(clean: Path, changed: list[str]) -> str:
@@ -346,7 +362,6 @@ def self_check(clean: Path, changed: list[str]) -> str:
             elif rel.endswith(".json"):
                 json.loads((clean / rel).read_bytes())
         except (SyntaxError, ValueError) as e:  # UnicodeDecodeError and JSONDecodeError are ValueErrors
-            print(f"{rel}: {e}")
             return f"{rel} ({type(e).__name__}: {e})"[:300]
     return ""
 
