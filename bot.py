@@ -53,13 +53,13 @@ import logging
 import os
 import queue
 import re
-import shutil
 import subprocess
 import threading
 import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
+from functools import partial
 from pathlib import Path
 from typing import Callable
 
@@ -158,9 +158,9 @@ def _extra(name: str, repo: str, mount: str, **kw) -> Target:
 
 ALL = {t.name: t for t in [
     Target("course", GH_REPO, REPO_DIR, PR_CACHE, "prompt.md", "/work", "/github", eb.allowed, _course_check),
-    _extra("self", SELF_REPO, "/bot", allowed=eb.allowed_self, check=eb.self_check, tag=lambda verdict, changed: "self",
+    _extra("self", SELF_REPO, "/bot", allowed=eb.allowed_self, check=partial(eb.in_child, "self_check"), tag=lambda verdict, changed: "self",
            pr_note="A change to errata-bot itself: it goes live as soon as it is merged (the server deploys main)."),
-    _extra("slides", SLIDES_REPO, "/slides", allowed=eb.allowed_slides, check=eb.tex_check, tag=eb.slides_tag,
+    _extra("slides", SLIDES_REPO, "/slides", allowed=eb.allowed_slides, check=partial(eb.in_child, "tex_check"), tag=eb.slides_tag,
            pr_note="The LaTeX build is checked by this repo's CI on the PR."),
 ]}
 TARGETS = {n: t for n, t in ALL.items() if t.repo}
@@ -400,6 +400,7 @@ def run_claude(work: Path, prompt: str, name: str, session_dir: Path, prs: Path 
     uid, gid = os.getuid(), os.getgid()
     cmd = [
         "docker", "run", "--rm", "-i", "--name", name,
+        "--log-driver", "none",                  # else Docker keeps all output on the server's main disk
         "--cgroup-parent", "errata.slice",       # shares the slice's 1-CPU / memory cap
         "--cpus", "1", "--memory", "1536m", "--pids-limit", "512",
         "--network", "none",                     # the auth socket below is the only way out
@@ -424,7 +425,7 @@ def run_claude(work: Path, prompt: str, name: str, session_dir: Path, prs: Path 
     ]
     env = {k: os.environ[k] for k in ("PATH", "HOME") if k in os.environ}
     try:
-        proc = subprocess.run(cmd, input=prompt, capture_output=True, text=True, env=env, timeout=CLAUDE_TIMEOUT)
+        proc = adversarial.run_capped(cmd, input=prompt, env=env, timeout=CLAUDE_TIMEOUT)
     except subprocess.TimeoutExpired:
         subprocess.run(["docker", "kill", name], capture_output=True)
         return ""
@@ -458,18 +459,20 @@ def latest_call(session_dir: Path, session_id: str) -> tuple[str, int]:
     the saved session. Not from the result's modelUsage: like total_cost_usd, that covers the
     whole session, so after a model switch it can still be mostly the old model."""
     for f in session_dir.glob(f"projects/*/{session_id}.jsonl"):
-        for line in reversed(f.read_text(errors="replace").splitlines()):
+        for line in reversed(adversarial.safe_read(f, 20_000_000, end=True).splitlines()):
             if '"type":"assistant"' in line:
                 msg = json.loads(line).get("message", {})
                 if msg.get("model") == "<synthetic>":  # written by Claude Code, not an API call
                     continue
                 u = msg.get("usage", {})
                 return msg.get("model") or "", sum(u.get(k) or 0 for k in ("input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"))
+        break  # there is only one
     return "", 0
 
 
 def model_name(mid: str) -> str:
     """A full model id as the footer shows it, e.g. `opus5.5`."""
+    mid = re.sub(r"[^\w.-]", "", mid)[:40]  # it comes from the container
     mid = re.sub(r"-\d{8}$", "", mid.removeprefix("claude-"))  # drop a date suffix
     return re.sub(r"^([a-z]+)-(\d+)-(\d+)$", r"\1\2.\3", mid)  # opus-5-5 -> opus5.5
 
@@ -517,14 +520,16 @@ def pr_comments(repo: str, number: int, token: str, skip: set[str] = frozenset()
 
 
 def github_safe(text: str, allowed_logins: set[str]) -> str:
-    """Make Claude's text fit for a public GitHub comment: no credentials, no Slack markup,
-    and @mentions only of people already on the PR (others become inert code spans)."""
+    """Make Claude's text fit for GitHub: no credentials, no Slack markup, and @mentions only of
+    people already on the PR (others get an invisible space after the @). Code stays as it is:
+    GitHub notifies nobody from there, and it may hold @decorators."""
     text = eb.TOKEN_RE.sub("[redacted]", text)
     text = re.sub(r"<!(?:channel|here|everyone|subteam\^)[^>]*>", "", text)
     text = re.sub(r"<@[A-Z0-9]+(?:\|[^>]*)?>", "", text)
     allowed = {a.lower() for a in allowed_logins}
-    return re.sub(r"(?<![\w`/])@([A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\[bot\])?)",
-                  lambda m: m.group(0) if m.group(1).lower() in allowed else f"`@{m.group(1)}`", text)
+    return re.sub(r"(?ms)^ {0,3}```[^`\n]*\n.*?^ {0,3}```|(?<![\\`])`[^`\n]+`"
+                  r"|(?<![\w/])@([A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\[bot\])?)",
+                  lambda m: m.group(0) if not m.group(1) or m.group(1).lower() in allowed else f"@\u200b{m.group(1)}", text)
 
 
 def post_pr_comment(repo: str, number: int, verdict: dict, allowed_logins: set[str], token: str) -> str:
@@ -577,12 +582,20 @@ def follow_up_prompt(new_messages: str, ws: "dict[str, Workspace]", has_images: 
     )
 
 
+def remove_tree(path: Path) -> None:
+    """Delete a folder that the container could write to, also if it locked a folder in there."""
+    subprocess.run(["chmod", "-R", "u+rwX", str(path)], capture_output=True)
+    subprocess.run(["rm", "-rf", str(path)], capture_output=True)
+
+
 def prune_sessions() -> None:
     """Forget conversations for threads untouched in SESSION_MAX_AGE."""
     cutoff = time.time() - SESSION_MAX_AGE
-    for record in THREADS.glob("*.json") if THREADS.exists() else []:
-        if record.stat().st_mtime < cutoff:
-            shutil.rmtree(SESSIONS / record.stem, ignore_errors=True)
+    for key in {p.stem for p in THREADS.glob("*.json")} | {p.name for p in SESSIONS.glob("*")}:
+        record = THREADS / f"{key}.json"
+        # A first run that failed leaves only a folder. Not st_mtime, which the container can set.
+        if (record if record.exists() else SESSIONS / key).stat().st_ctime < cutoff:
+            remove_tree(SESSIONS / key)
             record.unlink(missing_ok=True)
 
 
@@ -604,7 +617,7 @@ class Workspace:
     changed: list[str] = field(default_factory=list)
 
     def reset(self) -> None:
-        shutil.rmtree(self.work)
+        remove_tree(self.work)
         self.work.mkdir()
         subprocess.run(["tar", "-x", "-C", str(self.work)], input=self.archive, check=True)
 
@@ -720,7 +733,7 @@ def handle(job: dict) -> str:
 
     run_dir = RUNS_DIR / ts.replace(".", "-")
     prs_dir = run_dir / "prs"  # the course's GitHub context, with each extra target's in a subdirectory
-    shutil.rmtree(run_dir, ignore_errors=True)
+    remove_tree(run_dir)
     run_dir.mkdir(parents=True)
     ws: dict[str, Workspace] = {}
     try:
@@ -754,7 +767,7 @@ def handle(job: dict) -> str:
             verdict = eb.normalise_verdict(raw, "see `journalctl -u errata-bot` on the server")
             if verdict["decision"] == "ERROR":  # lost or broken session: start this thread afresh
                 log.warning("resuming %s failed; running from scratch", record["session_id"])
-                shutil.rmtree(session_dir, ignore_errors=True)
+                remove_tree(session_dir)
                 session_dir.mkdir(parents=True)
                 for w in ws.values():
                     w.reset()  # it may have edited files before failing
@@ -897,9 +910,12 @@ def handle(job: dict) -> str:
             text += f"\n\nReplied on GitHub: {commented}" if commented.startswith("http") else f"\n\n{commented}"
         if tracked:
             text += f"\n\nTracked for a maintainer in {tracked}"
-        if out:
-            used, ctx = latest_call(session_dir, session_id) if session_id else ("", 0)
-            text += "\n" + footer(used or model, effort, out, ctx, max(cost, 0.0))
+        if session_id:
+            try:
+                used, ctx = latest_call(session_dir, session_id)
+                text += "\n" + footer(used or model, effort, out, ctx, max(cost, 0.0))
+            except Exception as e:  # not worth losing the reply over
+                log.warning("reading the session file failed: %s", e)
         reply(channel, thread_ts, text)
         mark("reply")
         try:
@@ -918,7 +934,12 @@ def handle(job: dict) -> str:
     finally:
         for w in ws.values():
             subprocess.run(["git", "worktree", "remove", "--force", str(w.clean)], cwd=w.t.dir, capture_output=True)
-        shutil.rmtree(run_dir, ignore_errors=True)
+        # Conversations stay for 30 days on a small disk. One is normally a few MB: drop it if it takes over
+        # 200 MB, counting 4 kB more per file, since many empty files fill a disk too, or if `find` can't look into it.
+        found = subprocess.run(["find", str(SESSIONS / key), "-printf", "%b "], capture_output=True, text=True)
+        if found.returncode or sum(4096 + 512 * int(b) for b in found.stdout.split()) > 200_000_000:
+            remove_tree(SESSIONS / key)
+        remove_tree(run_dir)
 
 
 def flag_on_pr(repo: str, number: int, tested, verdict: dict, token: str) -> None:
@@ -959,7 +980,7 @@ def push_and_open_pr(t: Target, clean: Path, changed: list[str], verdict: dict, 
         return pr_url
 
     body = (
-        f"{str(verdict.get('pr_summary', '')).strip()}\n\nReported in Slack: {permalink}\n\n"
+        f"{github_safe(str(verdict.get('pr_summary', '')).strip(), set())}\n\nReported in Slack: {permalink}\n\n"
         "Opened automatically by errata-bot from a Slack report. "
         "The diagnosis and the fix are both unreviewed: please check them before merging.\n"
     )
@@ -981,10 +1002,11 @@ def file_issue(t: Target, verdict: dict, clean: Path, changed: list[str], permal
     """Track a report the bot could not fix as a GitHub issue: a comment on this thread's
     earlier issue on t.repo (`state["issue"]`, updated here), or on the open issue Claude
     named, or else a new issue. Returns its URL."""
-    body = str(verdict.get("issue_body") or verdict.get("pr_summary") or verdict["slack_reply"]).strip()
+    body = github_safe(str(verdict.get("issue_body") or verdict.get("pr_summary") or verdict["slack_reply"]).strip(), set())
     if verdict["decision"] == "BUILD_FAILED" and changed:
-        diff = git("diff", cwd=clean)[:60_000]
-        body += f"\n\nThe fix I drafted failed the build check:\n\n<details><summary>Attempted diff</summary>\n\n```diff\n{diff}\n```\n</details>"
+        diff = git("diff", "--", *changed, cwd=clean)[:60_000]
+        fence = adversarial._fence(diff)  # an unchanged ``` in the diff would end the block
+        body += f"\n\nThe fix I drafted failed the build check:\n\n<details><summary>Attempted diff</summary>\n\n{fence}diff\n{diff}\n{fence}\n</details>"
     body += (f"\n\nReported in Slack: {permalink}\n\n"
              "Filed automatically by errata-bot, which could not fix this itself. Unreviewed: please check.\n")
     target = state.get("issue")
