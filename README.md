@@ -45,10 +45,6 @@ the time Claude spends on the report.
 | `deploy/slack-manifest.yml` | The Slack app definition. |
 | `tests/` | `python -m pytest tests/`, with stand-ins for Slack, GitHub and Claude. Needs only pytest. |
 
-`legacy/github-actions-errata-bot.yml` is an older GitHub Actions version of the same
-job (much slower: it boots a VM per run), kept for reference. It ran as a workflow inside
-the course repo and is not wired up here.
-
 ## What it can and cannot do
 
 - It cannot write to `main`. Pushes use the errata-bot GitHub App, which is not on the
@@ -124,7 +120,7 @@ to add you image seeing capabilities") is `ERRATA_BOT_SELF_REPO` (e.g.
 updates a `[errata-bot][self]` PR.
 
 - It can only change existing top-level `*.py`, `*.md` and `*.json` files. `deploy/`
-  (which runs as root), `legacy/` and dotfiles such as `.github/` are always blocked.
+  (which runs as root) and dotfiles such as `.github/` are always blocked.
   What it can't change (a Slack scope in `deploy/slack-manifest.yml`, the Dockerfile,
   `install.sh`) it lists in the PR and the reply for a maintainer to do; if it can do
   nothing, it files an issue on the bot's repo.

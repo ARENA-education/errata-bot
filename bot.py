@@ -33,7 +33,7 @@ can trigger a change to any target, so each repo's edits get that repo's own all
 files and check, whatever Claude said; a wrong choice at worst opens a PR on another
 repo for a human to close. Each push and API call uses a token for its own repo alone.
 A self-fix run copies back only
-errata_bot.allowed_self files (top-level *.py, *.md, *.json; never deploy/, legacy/ or
+errata_bot.allowed_self files (top-level *.py, *.md, *.json; never deploy/ or
 dotfiles) and checks them by compiling, never by running them; nothing it changes runs
 until a maintainer merges it (the server then deploys main). A slides run copies back only
 errata_bot.allowed_slides files (existing chapter*/part*/**.tex; never the shared
@@ -73,7 +73,7 @@ import adversarial
 import auth_proxy
 import invite_watch
 import model_watch
-import errata_bot as eb  # shared with the GitHub Actions version: Slack, verdict, blocked files
+import errata_bot as eb  # Slack, verdict, blocked files
 
 logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
 log = logging.getLogger("errata-bot")

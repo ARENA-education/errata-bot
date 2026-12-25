@@ -1,23 +1,14 @@
 #!/usr/bin/env python3
 """
-Helpers shared by bot.py (the service): Slack calls, reading the thread, which files a fix
-may change, the checks, verdicts and PR titles. Stdlib only.
-
-The subcommands are for the old GitHub Actions version (legacy/, not wired up):
-
-    fetch    Read the Slack thread the bot was mentioned in -> report.txt, permalink.txt
-    verdict  Normalise the raw `claude -p --output-format json` output -> verdict.json
-    apply    Copy Claude's edits from the scratch copy into the real checkout (allowed
-             paths only), parse-check the touched sections, write PR title/body
-    reply    Post the outcome back to the Slack thread
+Helpers shared by bot.py (the service): Slack calls, reading the thread, which files a fix may
+change, the checks, verdicts and PR titles. Stdlib only.
 
 SECURITY: the Slack report is untrusted text and Claude reads it, so Claude's output is
 untrusted too. Claude therefore works on a copy of the repo that has no .git and holds
-no tokens, and `apply` copies back only tracked files that are not in BLOCKED below.
+no tokens, and bot.py copies back only tracked files that are not in BLOCKED below.
 Nothing Claude wrote is ever executed by a step that holds a token. Keep it that way.
 """
 
-import argparse
 import json
 import os
 import re
@@ -50,10 +41,9 @@ def allowed(rel: str) -> bool:
 # Self-fix (bot.py's ERRATA_BOT_SELF_REPO): in the bot's own repo, only its top-level code,
 # prompts and schemas may change. Always blocked, whatever else matches:
 #   - deploy/: install.sh, the systemd unit and the image run as root.
-#   - legacy/: not wired up; nothing there should change.
 #   - dotfiles and dot-dirs (.github/ etc.), as above.
 SELF_ALLOWED = re.compile(r"[^/]+\.(?:py|md|json)")
-SELF_BLOCKED = [BLOCKED[0], re.compile(r"^deploy/"), re.compile(r"^legacy/")]
+SELF_BLOCKED = [BLOCKED[0], re.compile(r"^deploy/")]
 
 
 def allowed_self(rel: str) -> bool:
@@ -111,20 +101,6 @@ def slack_origin(pr_body: str) -> tuple[str, str] | None:
     """(channel, thread_ts) of the Slack thread a bot PR's description says it came from."""
     m = SLACK_LINK_RE.search(pr_body or "")
     return (m.group(1), f"{m.group(2)}.{m.group(3)}") if m else None
-
-
-def cmd_fetch(args):
-    # Acknowledge straight away so the reporter knows the mention was seen.
-    try:
-        slack("reactions.add", channel=args.channel, timestamp=args.ts, name="eyes")
-    except RuntimeError as e:  # already_reacted on a re-run, etc.
-        print(f"(reaction skipped: {e})")
-
-    thread = read_thread(args.channel, args.ts, args.thread_ts)
-    Path(args.out).write_text(thread, encoding="utf-8")
-
-    link = slack("chat.getPermalink", channel=args.channel, message_ts=args.thread_ts)["permalink"]
-    Path(args.permalink_out).write_text(link, encoding="utf-8")
 
 
 # The usage footer the bot appends to its replies (a `...↻...` code span on the last
@@ -230,35 +206,7 @@ def safe_mentions(text: str, allowed: set[str]) -> str:
     return re.sub(rf"<(?=[!@])(?!@(?:{'|'.join(allowed)})[|>])", "&lt;", text)
 
 
-def cmd_reply(args):
-    run_url = os.environ.get("RUN_URL", "")
-    if args.override:
-        text = args.override
-    else:
-        try:
-            verdict = json.loads(Path(args.verdict).read_text(encoding="utf-8"))
-            text = verdict["slack_reply"]
-        except (OSError, ValueError, KeyError):
-            text = f"Something went wrong on my side before I could look at this. Run log: {run_url}"
-            verdict = {}
-        if args.pr_url:
-            verb = "Updated the fix PR" if args.pr_updated else "Fix PR"
-            text += f"\n\n{verb} (needs a maintainer's review before it is merged): {args.pr_url}"
-        elif verdict.get("decision") == "FIXED" and args.dry_run:
-            text += "\n\n(Dry run: I drafted a fix but did not open a PR.)"
-        elif verdict.get("decision") == "FIXED":
-            text += f"\n\n(I drafted a fix but opening the PR failed, so a maintainer will need to look. Run log: {run_url})"
-    slack("chat.postMessage", channel=args.channel, thread_ts=args.thread_ts, text=text, unfurl_links="false")
-
-
 # -------------------------------------------------------------------------- verdict
-
-
-def cmd_verdict(args):
-    raw = Path(args.claude_json).read_text(encoding="utf-8", errors="replace") if Path(args.claude_json).exists() else ""
-    verdict = normalise_verdict(raw, os.environ.get("RUN_URL", ""))
-    Path(args.out).write_text(json.dumps(verdict, indent=2), encoding="utf-8")
-    print(f"decision: {verdict['decision']}")
 
 
 def normalise_verdict(raw: str, log_hint: str) -> dict:
@@ -463,88 +411,3 @@ def pr_title(verdict: dict, changed: list[str], clean: Path, tag: str = "") -> s
     # Claude may still have put its own [tags] at the front of the title: drop them.
     title = re.sub(r"^(?:\s*\[[^\]]*\])+", "", " ".join(str(verdict.get("pr_title", "")).split())).strip()
     return f"[errata-bot][{tag}] {title or 'Errata fix'}"[:250]  # GitHub refuses more than 256
-
-
-def cmd_apply(args):
-    work, clean, tmp = Path(args.work), Path(args.clean), Path(args.tmp)
-    verdict_path = tmp / "verdict.json"
-    verdict = json.loads(verdict_path.read_text(encoding="utf-8"))
-    has_fix = False
-
-    if verdict["decision"] == "FIXED":
-        changed = changed_allowed_files(work, clean)
-        for rel in changed:
-            (clean / rel).write_bytes((work / rel).read_bytes())  # bytes, so CRLF files stay CRLF
-        print("Changed files:", changed or "none")
-
-        if not changed:
-            verdict["decision"] = "NEEDS_HUMAN"
-            verdict["slack_reply"] += "\n\n(I could not apply a fix automatically, so this needs a maintainer.)"
-        else:
-            bad = parse_check(clean, [f for f in changed if "/master_" in f])
-            if bad:
-                verdict["decision"] = "BUILD_FAILED"
-                verdict["slack_reply"] += (
-                    f"\n\n(I drafted a fix, but section {bad} then failed the build check, "
-                    "so I have not opened a PR. This needs a maintainer.)"
-                )
-            else:
-                has_fix = True
-                summary = str(verdict.get("pr_summary", "")).strip()
-                permalink = (tmp / "permalink.txt").read_text(encoding="utf-8").strip()
-                (tmp / "changed.txt").write_text("\n".join(changed) + "\n", encoding="utf-8")
-                (tmp / "pr_title.txt").write_text(pr_title(verdict, changed, clean), encoding="utf-8")
-                (tmp / "pr_body.md").write_text(
-                    f"{summary}\n\nReported in Slack: {permalink}\n\n"
-                    "Opened automatically by errata-bot from a Slack report. "
-                    "The diagnosis and the fix are both unreviewed: please check them before merging.\n",
-                    encoding="utf-8",
-                )
-        verdict_path.write_text(json.dumps(verdict, indent=2), encoding="utf-8")
-
-    with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:
-        f.write(f"has_fix={'true' if has_fix else 'false'}\n")
-
-
-# ----------------------------------------------------------------------------- main
-
-
-def main():
-    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    sub = parser.add_subparsers(dest="cmd", required=True)
-
-    p = sub.add_parser("fetch")
-    p.add_argument("--channel", required=True)
-    p.add_argument("--ts", required=True)
-    p.add_argument("--thread-ts", required=True)
-    p.add_argument("--out", required=True)
-    p.add_argument("--permalink-out", required=True)
-    p.set_defaults(func=cmd_fetch)
-
-    p = sub.add_parser("verdict")
-    p.add_argument("--claude-json", required=True)
-    p.add_argument("--out", required=True)
-    p.set_defaults(func=cmd_verdict)
-
-    p = sub.add_parser("apply")
-    p.add_argument("--work", required=True)
-    p.add_argument("--clean", required=True)
-    p.add_argument("--tmp", required=True)
-    p.set_defaults(func=cmd_apply)
-
-    p = sub.add_parser("reply")
-    p.add_argument("--channel", required=True)
-    p.add_argument("--thread-ts", required=True)
-    p.add_argument("--verdict", default="")
-    p.add_argument("--pr-url", default="")
-    p.add_argument("--override", default="")
-    p.add_argument("--pr-updated", action="store_true")
-    p.add_argument("--dry-run", action="store_true")
-    p.set_defaults(func=cmd_reply)
-
-    args = parser.parse_args()
-    args.func(args)
-
-
-if __name__ == "__main__":
-    main()
