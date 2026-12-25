@@ -190,3 +190,7 @@ script `/usr/local/sbin/errata-bot-autodeploy`) checks `main` every 2 minutes an
 has moved, waits for any run in progress, runs `install.sh` and posts the new commits in
 `#errata-bot-test`. So merging to `main` deploys it.
 Each finished job logs its stage timings to the journal.
+
+## Licence
+
+[MIT](LICENSE), like `arena-slides` and `liveplot`: reuse it as you like, and keep the copyright notice. Claude wrote most of the code.
