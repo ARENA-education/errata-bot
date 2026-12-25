@@ -219,13 +219,13 @@ def diff_of(orig: Path, work: Path, changed: list[str]) -> str:
     return "".join(out)
 
 
-def run(*, work: Path, orig: Path, run_dir: Path, name: str, verdict: dict, raw: str, model: str,
+def run(*, work: Path, orig: Path, before: Path, run_dir: Path, name: str, verdict: dict, raw: str, model: str,
         attack_model: str, image: str, here: Path, session_dir: Path, run_claude, take_slot, changed_files, log,
         effort: str = "", attack_effort: str = "") -> Result:
     """Attack, run, revise, repeat. `run_claude(work, prompt, name, session_dir, model, resume=, schema=,
     workdir=, mounts=, effort=)` runs one Claude session (the fixer's at `effort`, the attacker's at
     `attack_effort`; empty means Claude Code's default); `take_slot()` charges one run to the daily cap;
-    `changed_files()` lists the files the fix changes."""
+    `changed_files()` lists the files the fix changes. `before` is main; on a follow-up, `orig` is the PR as it was."""
     res = Result()
     adv, attack_in = run_dir / "adv", run_dir / "attack-in"
     attack_session = run_dir / "attack-session"
@@ -273,6 +273,8 @@ def run(*, work: Path, orig: Path, run_dir: Path, name: str, verdict: dict, raw:
         if not take_slot():
             res.note = "stopped early: the bot's daily run cap was reached"
             break
+        kept = run_dir / f"before-revise{round_no}"
+        subprocess.run(["cp", "-a", str(work), str(kept)], check=True)
         raw_f = run_claude(work, revise_prompt(round_no, res.cases, summary), f"{name}-revise{round_no}", session_dir,
                            model, resume=fixer_id, mounts=[(work, "/repo", False), (adv, "/adv", True)], effort=effort)
         out_f = _json(raw_f)
@@ -281,6 +283,8 @@ def run(*, work: Path, orig: Path, run_dir: Path, name: str, verdict: dict, raw:
             res.note = "the fixer did not return a revised fix" + (f" (it decided {v.get('decision')})" if isinstance(v, dict) else "")
             if isinstance(v, dict) and v.get("decision"):
                 res.verdict, res.raw = v, raw_f
+            work.rename(run_dir / "half-done")  # it may have been cut off in the middle of an edit:
+            kept.rename(work)  # the PR gets the version the cases ran on
             break
         res.verdict, res.raw, verdict = v, raw_f, v
         fixer_id = out_f.get("session_id") or fixer_id
@@ -293,7 +297,7 @@ def run(*, work: Path, orig: Path, run_dir: Path, name: str, verdict: dict, raw:
     # The "before" column: the cases that should be caught, against the files before the fix.
     for i, c in enumerate(res.cases):
         if c.expect == "fail":
-            e, s, o = run_case(image, orig, adv, c.name, f"{name}-before{i}")
+            e, s, o = run_case(image, before, adv, c.name, f"{name}-before{i}")
             c.before = {"exit": e, "seconds": s, "output": o}
     return res
 
@@ -323,8 +327,8 @@ def slack_summary(res: Result) -> str:
     caught_before = sum(1 for c in res.cases if c.expect == "fail" and c.before and c.before.get("exit") == 0)
     if res.ok:
         s = (f"Tested against {n} adversarial cases ({good} correct solutions, {bad} wrong ones) over {rounds} "
-             f"round{'s' * (rounds > 1)}: every correct solution passes and every wrong one is caught with a message "
-             "that names the problem.")
+             f"round{'s' * (rounds > 1)}: every correct solution passes and every wrong one is caught"
+             + " with a message that names the problem" * all(c.message for c in res.cases if c.expect == "fail") + ".")
     else:
         probs = res.problems
         s = (f"⚠️ Tested against {n} adversarial cases over {rounds} round{'s' * (rounds > 1)}, and {len(probs)} "

@@ -18,6 +18,9 @@ WorkingDirectory=/opt/errata-bot
 ExecStart=/opt/errata-bot/venv/bin/python /opt/errata-bot/bot.py
 Restart=always
 RestartSec=10
+# On a restart bot.py finishes the mentions it has taken: tell only it to stop, not the containers it is waiting for.
+KillMode=mixed
+TimeoutStopSec=1h
 NoNewPrivileges=yes
 ProtectSystem=full
 ProtectHome=yes
