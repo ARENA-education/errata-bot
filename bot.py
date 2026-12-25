@@ -996,9 +996,21 @@ def push_and_open_pr(t: Target, clean: Path, changed: list[str], verdict: dict, 
     bot_login = f"{app['slug']}[bot]"
     bot_id = github("GET", f"/users/{urllib.request.quote(bot_login)}", token)["id"]
 
+    ident = ["-c", f"user.name={bot_login}", "-c", f"user.email={bot_id}+{bot_login}@users.noreply.github.com"]
     git("add", "--", *changed, cwd=clean)
-    git("-c", f"user.name={bot_login}", "-c", f"user.email={bot_id}+{bot_login}@users.noreply.github.com",
-        "commit", "-q", "-m", title, cwd=clean)
+    git(*ident, "commit", "-q", "-m", title, cwd=clean)
+    # While Claude worked, main may have moved, or for a follow-up the PR's branch: put the commit on what is there now.
+    # GitHub refuses a push that is behind the branch, and a new branch whose workflow files differ from main's (they
+    # look like a change to a workflow, for which the app has no permission).
+    base = branch if pr_url else "main"
+    git("reset", "-q", "--hard", cwd=clean)  # the build check rewrites master_*.ipynb, and rebase wants a clean tree
+    try:
+        git("fetch", "-q", "origin", f"+refs/heads/{base}:refs/errata/base", cwd=clean, token=token)
+        # --empty=keep: if the same fix has landed meanwhile, an empty PR is clearer than GitHub's 422 for no commits
+        git(*ident, "rebase", "-q", "--empty=keep", "--onto", "refs/errata/base", "HEAD~1", cwd=clean, token=token)
+    except RuntimeError as e:  # conflicts with what landed: push on the old base as before
+        subprocess.run(["git", "rebase", "--abort"], cwd=clean, capture_output=True)
+        log.warning("rebasing %s onto the current %s failed, pushing on the old base: %s", branch, base, e)
     git("push", "-q", f"https://github.com/{t.repo}.git", f"HEAD:refs/heads/{branch}", cwd=clean, token=token)
     if pr_url:
         return pr_url
