@@ -31,6 +31,50 @@ def test_a_follow_up_gets_a_new_pr_if_its_pr_was_merged_meanwhile(mention, monke
     assert pushed.pop().startswith("HEAD:refs/heads/errata-bot/1-2-")
 
 
+def test_the_fix_goes_on_top_of_what_landed_meanwhile(monkeypatch, tmp_path):
+    def git(*args, cwd="github"):
+        return bot.git("-c", "user.name=x", "-c", "user.email=x@x", *args, cwd=tmp_path / cwd).strip()
+
+    def land(branch, name, text):  # somebody else's commit, on GitHub
+        git("checkout", "-q", branch)
+        (tmp_path / "github" / name).write_text(text)
+        git("add", ".")
+        git("commit", "-qm", "x")
+        git("checkout", "-q", "--detach")  # so that the bot can push to the branch
+
+    def push(branch, text, pr_url=""):
+        (tmp_path / branch / "notes.md").write_text(text)
+        (tmp_path / branch / "master.ipynb").write_text("rewritten by the build check")
+        bot.push_and_open_pr(bot.TARGETS["course"], tmp_path / branch, ["notes.md"], {"pr_title": "A fix"}, f"errata-bot/{branch}", pr_url, "", "")
+
+    monkeypatch.setattr(bot, "github", lambda *args: {"state": "open", "slug": "bot", "id": 1, "html_url": "https://github.com/o/course/pull/2"})
+    (tmp_path / "github").mkdir()
+    git("init", "-q", "-b", "main")
+    (tmp_path / "github/master.ipynb").write_text("old")
+    git("add", ".")
+    git("commit", "-qm", "x")
+    land("main", "notes.md", "old")
+    for branch in ("other-file", "same-fix", "conflict"):
+        git("clone", "-q", "github", branch, cwd=".")
+        git("config", f"url.{tmp_path}/github.insteadOf", "https://github.com/o/course.git", cwd=branch)
+
+    land("main", "ci.yml", "new")  # GitHub refuses a new branch that has an older workflow file than main
+    push("other-file", "new")
+    assert git("diff", "--name-only", "main", "errata-bot/other-file") == "notes.md"
+
+    land("errata-bot/other-file", "more.md", "by a maintainer")  # and a push that would drop somebody's commit
+    push("other-file", "newer", pr_url="https://github.com/o/course/pull/2")
+    assert git("show", "errata-bot/other-file:more.md") == "by a maintainer"
+    assert git("show", "errata-bot/other-file:notes.md") == "newer"
+
+    land("main", "notes.md", "new")
+    push("same-fix", "new")
+    assert git("rev-list", "--count", "main..errata-bot/same-fix") == "1"  # GitHub opens no PR without a commit
+
+    push("conflict", "different")  # a PR with a conflict is better than none
+    assert git("show", "errata-bot/conflict:notes.md") == "different"
+
+
 def test_a_thread_goes_on_with_its_second_pr(monkeypatch, tmp_path):
     def pr(number, label):
         return {"number": number, "title": "", "html_url": f"https://github.com/o/course/pull/{number}", "user": {"login": "bot"},
