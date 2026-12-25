@@ -31,7 +31,7 @@ import errata_bot as eb
 log = logging.getLogger("errata-bot.invite")
 
 ALERT_CHANNEL = os.environ.get("ERRATA_INVITE_ALERT_CHANNEL", "").strip()
-INVITE_PAGE = os.environ.get("ERRATA_INVITE_PAGE", "https://info-arena.github.io/ARENA_img/slack.html").strip()
+INVITE_PAGE = os.environ.get("ERRATA_INVITE_PAGE", "https://arena-education.github.io/ARENA_img/slack.html").strip()
 # Days after which the link expires (the choice made when creating it); unset: never.
 EXPIRES_DAYS = float(os.environ.get("ERRATA_INVITE_EXPIRES_DAYS", "0") or 0)
 MAX_USES = 400  # Slack's limit per link
@@ -94,12 +94,13 @@ def check(state: dict, link: str, members: int, now: float) -> tuple[dict, list[
 
 def loop(state_file: Path, post: Callable[[str], None]) -> None:
     time.sleep(90)  # let the connection come up first
+    failures = 0  # in a row
     while True:
         wait = INTERVAL
         try:
             link = current_link()
             if link is None:
-                log.warning("no single invite link found on %s", INVITE_PAGE)
+                raise ValueError(f"no single invite link found on {INVITE_PAGE}")
             else:
                 try:
                     state = json.loads(state_file.read_text())
@@ -113,9 +114,16 @@ def loop(state_file: Path, post: Callable[[str], None]) -> None:
                     post(text)
                     log.info("posted: %s", text)
                 state_file.write_text(json.dumps(new))  # after posting: a failed post is retried
-        except Exception:
+            failures = 0
+        except Exception as e:
             log.exception("invite link check failed; will retry in an hour")
-            wait = RETRY
+            wait, failures = RETRY, failures + 1
+            if failures == 24:  # a day; say so once, as model_watch.py does
+                try:
+                    post(f":warning: The check of the Slack invite link on {INVITE_PAGE} has been failing for a day: {e}")
+                except Exception:
+                    failures -= 1  # try again in an hour
+                    log.exception("could not post about the failing invite link check")
         time.sleep(wait)
 
 

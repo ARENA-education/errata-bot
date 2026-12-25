@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """
-Helpers for .github/workflows/errata-bot.yml (stdlib only).
+Helpers shared by bot.py (the service): Slack calls, reading the thread, which files a fix
+may change, the checks, verdicts and PR titles. Stdlib only.
 
-Subcommands, in the order the workflow calls them:
+The subcommands are for the old GitHub Actions version (legacy/, not wired up):
 
     fetch    Read the Slack thread the bot was mentioned in -> report.txt, permalink.txt
     verdict  Normalise the raw `claude -p --output-format json` output -> verdict.json
@@ -29,7 +30,8 @@ from pathlib import Path
 # Files the bot may never change, whatever Claude wrote. Anything else that is already
 # tracked can be changed: a PR is cheap and a maintainer reviews it. Generated files
 # (solutions.py, notebooks, instructions/) are discouraged by the prompt, not blocked.
-# What IS blocked is anything that runs with a token or on a maintainer's machine:
+# What IS blocked is anything that runs with a token, or by itself on a maintainer's machine
+# (install.sh, requirements.txt and arena_lib/ are not: review them like any other code):
 #   - dotfiles and dot-dirs at any depth: .github/ (workflows, this script, the prompt),
 #     .claude/ (hooks), .pre-commit-config.yaml, .gitattributes, ...
 #   - infrastructure/core/: parse_check runs main.py from it next to the bot's tokens.
@@ -151,7 +153,7 @@ def thread_images(channel: str, ts: str, thread_ts: str, dest: Path) -> dict[str
     """Download the images attached by humans in the thread up to the mention at `ts` into
     `dest`, under names we choose. Returns {slack file id: file name}. Runs here, outside the
     container, with the bot token; the container only ever sees `dest`, read-only."""
-    messages = slack("conversations.replies", channel=channel, ts=thread_ts, limit=100)["messages"]
+    messages = slack("conversations.replies", channel=channel, ts=thread_ts, limit=1000)["messages"]
     opener = urllib.request.build_opener(_NoRedirect)
     found: dict[str, str] = {}
     for m in messages:
@@ -184,22 +186,23 @@ def thread_images(channel: str, ts: str, thread_ts: str, dest: Path) -> dict[str
 def read_thread(channel: str, ts: str, thread_ts: str, after: str = "", images: dict[str, str] | None = None) -> str:
     """The thread up to and including the mention at `ts`, formatted for the prompt.
     With `after`, only the messages posted after that ts (for a resumed conversation).
-    With `images` (from thread_images), attached images are listed as /images/<name>."""
+    With `images` (from thread_images), attached images are listed as /images/<name>; other
+    attachments are only mentioned."""
     # The bot reads exactly one thread: the one it was mentioned in. Its own earlier
     # replies are kept, so a follow-up mention continues the same conversation.
-    messages = slack("conversations.replies", channel=channel, ts=thread_ts, limit=100)["messages"]
+    messages = slack("conversations.replies", channel=channel, ts=thread_ts, limit=1000)["messages"]
     lines = []
     for m in messages:
         if float(m["ts"]) > float(ts):
             break  # posted after the mention that triggered this run
         if after and float(m["ts"]) <= float(after):
             continue  # already in the conversation being resumed
-        text = re.sub(r"<@[A-Z0-9]+>", "", m.get("text", "")).strip()
+        text = m.get("text", "").strip()
         if m.get("bot_id"):
             text = FOOTER_RE.sub("", text)
-        for f in (m.get("files") or []) if images and not m.get("bot_id") else []:
-            if str(f.get("id")) in images:
-                text += f"\n[attached image: /images/{images[str(f['id'])]}]"
+        for f in (m.get("files") or []) if not m.get("bot_id") else []:
+            image = (images or {}).get(str(f.get("id")))
+            text += f"\n[attached image: /images/{image}]" if image else "\n[an attachment you can't open; say so if it matters]"
         text = text.strip()
         if not text:
             continue
@@ -217,7 +220,7 @@ def read_thread(channel: str, ts: str, thread_ts: str, after: str = "", images: 
 
 def thread_users(channel: str, ts: str, thread_ts: str) -> set[str]:
     """Humans who posted in the thread up to the mention: the only people the bot may tag."""
-    messages = slack("conversations.replies", channel=channel, ts=thread_ts, limit=100)["messages"]
+    messages = slack("conversations.replies", channel=channel, ts=thread_ts, limit=1000)["messages"]
     return {m["user"] for m in messages if m.get("user") and not m.get("bot_id") and float(m["ts"]) <= float(ts)}
 
 
@@ -271,8 +274,8 @@ def normalise_verdict(raw: str, log_hint: str) -> dict:
     else:
         message = str(out.get("result") or "").strip()[:500]
         # Subscription usage exhausted: pass Claude Code's own message through, since it
-        # is the thing that says when the limit resets.
-        if out.get("api_error_status") == 429 or re.search(r"usage limit|rate limit|limit reached|resets?\b", message, re.I):
+        # is the thing that says when the limit resets ("resets", so that "ECONNRESET" does not match).
+        if out.get("api_error_status") == 429 or re.search(r"usage limit|rate limit|limit reached|\bresets\b", message, re.I):
             verdict = {
                 "decision": "USAGE_LIMIT",
                 "slack_reply": "I've run out of Claude usage for now, so I couldn't look at this. "
@@ -282,8 +285,8 @@ def normalise_verdict(raw: str, log_hint: str) -> dict:
         else:
             verdict = {
                 "decision": "ERROR",
-                "slack_reply": "I hit an error before reaching a verdict on this, so a maintainer will need to look. "
-                f"Log: {log_hint}",
+                "slack_reply": f"I hit an error before reaching a verdict on this{f' ({message})' if out.get('is_error') and message else ''}, "
+                f"so a maintainer will need to look. Log: {log_hint}",
             }
         print(f"Claude did not return a verdict: {message!r}", file=sys.stderr)
 
@@ -431,7 +434,8 @@ def sections_of(changed: list[str], clean: Path) -> list[str]:
         if m := re.match(r'^\s+"(\d+(?:\.\d+)+)":\s*$', line):
             section = m.group(1)
         elif section and (m := re.match(r'^\s+(exercise_dir|streamlit_page):\s*"?([^"#]+?)"?\s*(?:#.*)?$', line)):
-            (by_dir if m.group(1) == "exercise_dir" else by_page)[(section.split(".")[0], m.group(2))] = section
+            # setdefault: further down, under `chapters:`, the file lists every exercise_dir a second time
+            (by_dir if m.group(1) == "exercise_dir" else by_page).setdefault((section.split(".")[0], m.group(2)), section)
 
     found = set()
     for rel in changed:
@@ -458,7 +462,7 @@ def pr_title(verdict: dict, changed: list[str], clean: Path, tag: str = "") -> s
         tag = re.sub(r"[^\w.,-]", "", str(verdict.get("section") or ""))[:20] or "misc"
     # Claude may still have put its own [tags] at the front of the title: drop them.
     title = re.sub(r"^(?:\s*\[[^\]]*\])+", "", " ".join(str(verdict.get("pr_title", "")).split())).strip()
-    return f"[errata-bot][{tag}] {title[:90] or 'Errata fix'}"
+    return f"[errata-bot][{tag}] {title or 'Errata fix'}"[:250]  # GitHub refuses more than 256
 
 
 def cmd_apply(args):

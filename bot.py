@@ -61,6 +61,7 @@ import urllib.request
 from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path
+from signal import SIGTERM, signal
 from typing import Callable
 
 import jwt  # PyJWT
@@ -92,7 +93,7 @@ SESSIONS = RUNS_DIR / "_sessions"
 THREADS = STATE / "threads"
 SESSION_MAX_AGE = 30 * 86400
 PR_CACHE = RUNS_DIR / "_pr_cache"  # open PRs' diffs and issues' comments, keyed by version
-PR_DIFF_MAX = 200_000  # bytes of diff kept per PR
+PR_DIFF_MAX = 1_000_000  # bytes of diff kept per PR
 
 GH_REPO = os.environ["GH_REPO"]  # e.g. ARENA-education/ARENA_materials
 # Optional extra targets (see ALL below); unset, Claude never sees them.
@@ -122,6 +123,7 @@ DAILY_CAP = int(os.environ.get("ERRATA_BOT_DAILY_CAP", "100"))
 DRY_RUN = os.environ.get("ERRATA_BOT_DRY_RUN", "").lower() == "true"
 IMAGE = os.environ.get("ERRATA_BOT_IMAGE", "errata-claude")
 CLAUDE_TIMEOUT = 20 * 60
+TOO_LONG = f"stopped after {CLAUDE_TIMEOUT // 60} minutes"
 # The model that attacks a code or test fix (adversarial.py). Sonnet by default: opus
 # found more, but used the subscription's weekly allowance too fast.
 ATTACK_MODEL = os.environ.get("ERRATA_BOT_ATTACK_MODEL", "sonnet")
@@ -147,6 +149,10 @@ class Target:
 
 
 def _course_check(clean: Path, changed: list[str]) -> str:
+    if failed := eb.in_child("self_check", clean, changed):  # the converter below lets Python that does not parse through
+        return failed
+    # Use the converter from where the branch left main, not one that was changed on the branch.
+    git("restore", "--source=origin/main...HEAD", "--", "infrastructure/core", cwd=clean)
     section = eb.parse_check(clean, [f for f in changed if "/master_" in f])
     return f"section {section}" if section else ""
 
@@ -230,7 +236,7 @@ def open_items(t: Target, token: str, own_branch: str, dest: Path) -> str:
         if pr["head"]["ref"] == own_branch:
             continue  # this thread's own PR is shown as <existing_fix>
         n = pr["number"]
-        diff = cached(f"pr-{n}-{pr['head']['sha']}.diff", lambda: github_diff(t.repo, n, token))
+        diff = cached(f"pr-{n}-{pr['head']['sha']}-{PR_DIFF_MAX}.diff", lambda: github_diff(t.repo, n, token))
         files = re.findall(r"^diff --git a/(\S+) b/", diff, re.M)
         if len(diff) > PR_DIFF_MAX:
             diff = diff[:PR_DIFF_MAX] + "\n[diff truncated]\n"
@@ -366,6 +372,8 @@ def on_request(client: SocketModeClient, req: SocketModeRequest) -> None:
         # Logged so that a new channel's id can be read here: invite the bot, mention it,
         # then add the id below to ERRATA_CHANNELS.
         log.info("ignored a mention in channel %s (not in ERRATA_CHANNELS)", event.get("channel"))
+        reply(event["channel"], event.get("thread_ts", event["ts"]), "I'm not set up for this channel. A maintainer can "
+              f"add its id, {event['channel']}, to ERRATA_CHANNELS on my server.")
         return
     if event["ts"] in seen:
         return
@@ -428,7 +436,7 @@ def run_claude(work: Path, prompt: str, name: str, session_dir: Path, prs: Path 
         proc = adversarial.run_capped(cmd, input=prompt, env=env, timeout=CLAUDE_TIMEOUT)
     except subprocess.TimeoutExpired:
         subprocess.run(["docker", "kill", name], capture_output=True)
-        return ""
+        return json.dumps({"is_error": True, "result": TOO_LONG})
     if proc.returncode != 0:
         log.warning("claude exited %d: %s", proc.returncode, proc.stderr.strip()[:500])
     return proc.stdout
@@ -498,7 +506,7 @@ def footer(model: str, effort: str, out: dict, ctx: int, cost: float) -> str:
 def pr_comments(repo: str, number: int, token: str, skip: set[str] = frozenset()) -> tuple[str, list[str], set[str]]:
     """Everything said on a PR (conversation comments, review summaries, inline review
     comments with their file and line), oldest first, leaving out the ids in `skip`.
-    Returns the text and the ids it covers."""
+    Returns the text, the ids of what people (not bots) said, and everybody's logins."""
     base = f"/repos/{repo}"
     items = []
     for c in github("GET", f"{base}/issues/{number}/comments?per_page=100", token):
@@ -514,7 +522,8 @@ def pr_comments(repo: str, number: int, token: str, skip: set[str] = frozenset()
     for when, cid, who, where, body in sorted(items):
         if cid in skip:
             continue
-        ids.append(cid)
+        if not who.endswith("[bot]"):  # the bot's own certificates are in the text, but they are no news
+            ids.append(cid)
         out.append(f"[{who}, {when.replace('T', ' ').rstrip('Z')}{', ' + where if where else ''}, id {cid}]\n{body.strip()}\n")
     return "\n".join(out), ids, {who for _, _, who, _, _ in items}
 
@@ -557,7 +566,7 @@ def repos_note(ws: "dict[str, Workspace]", follow_up: bool = False) -> str:
                 + f". {w.t.github}/INDEX.md lists its {w.index}.")
         if w.pr_url:
             line += (f" This thread has an open PR on it, {w.pr_url}: its edits are applied to these files, and "
-                     f"{w.t.github}/this-pr/ has its description, diff and GitHub comments ({len(w.comment_ids)} comment(s)"
+                     f"{w.t.github}/this-pr/ has its description, diff and GitHub comments ({len(w.comment_ids)} from people"
                      + (f", {w.new_comments} of them new since your last answer, at the end of comments.md"
                         if follow_up and w.new_comments else "") + ").")
         else:
@@ -629,8 +638,13 @@ def prepare(t: Target, thread_ts: str, run_dir: Path, prs_dir: Path, state: dict
     # One thread maps to one branch per repo. If that branch has an open PR, continue it.
     owner = t.repo.split("/")[0]
     branch = f"errata-bot/{thread_ts.replace('.', '-')}"
-    prs = github("GET", f"/repos/{t.repo}/pulls?head={owner}:{branch}&state=open", token)
+    prs = (github("GET", f"/repos/{t.repo}/pulls?head={owner}:{branch}&state=open", token)
+           # after a closed or merged PR the thread went on on `<branch>-<time>` (below)
+           or [p for p in github("GET", f"/repos/{t.repo}/pulls?state=open&per_page=100", token)
+               if (p["head"]["label"] or "").startswith(f"{owner}:{branch}-")])  # null: the author's account is gone
     pr = prs[0] if prs else None
+    if pr:
+        branch = pr["head"]["ref"]
     comments_all, comment_ids, commenters = "", [], set()
     if pr:
         try:
@@ -652,7 +666,7 @@ def prepare(t: Target, thread_ts: str, run_dir: Path, prs_dir: Path, state: dict
     clean = run_dir / f"clean-{t.name}"
     work = run_dir / ("work" if t.name == "course" else f"work-{t.name}")
     work.mkdir(parents=True)
-    git("worktree", "add", "-q", "--detach", str(clean), base, cwd=t.dir)
+    git("worktree", "add", "-q", "--detach", str(clean), base, cwd=t.dir, token=token)  # fetches the files, which the clone left out
     archive = subprocess.run(["git", "archive", base], cwd=t.dir, capture_output=True, check=True).stdout
     subprocess.run(["tar", "-x", "-C", str(work)], input=archive, check=True)
     dest = prs_dir / t.github.removeprefix("/github").lstrip("/")
@@ -666,7 +680,7 @@ def prepare(t: Target, thread_ts: str, run_dir: Path, prs_dir: Path, state: dict
         this = dest / "this-pr"
         this.mkdir(parents=True, exist_ok=True)
         (this / "description.md").write_text(f"# {pr['title']}\n{pr['html_url']}\n\n{pr.get('body') or ''}\n")
-        (this / "diff.patch").write_text(git("diff", f"origin/main...{base}", cwd=t.dir))
+        (this / "diff.patch").write_text(git("diff", f"origin/main...{base}", cwd=t.dir, token=token))
         (this / "comments.md").write_text(comments_all or "(no comments)\n")
     return Workspace(t, token, branch, clean, work, archive, index, pr, pr["html_url"] if pr else "", comment_ids,
                      commenters, len(set(comment_ids) - set(state.get("comments_seen", []))))
@@ -729,6 +743,7 @@ def handle(job: dict) -> str:
     if record.get("effort", EFFORT) != effort:
         log.info("thread %s switches to %s effort", thread_ts, effort)
     permalink = eb.slack("chat.getPermalink", channel=channel, message_ts=thread_ts)["permalink"]
+    people = eb.thread_users(channel, ts, thread_ts)  # read now: once the PR is open, only the reply itself may fail
     mark("slack")
 
     run_dir = RUNS_DIR / ts.replace(".", "-")
@@ -765,7 +780,7 @@ def handle(job: dict) -> str:
             raw = run_claude(course.work, follow_up_prompt(new, ws, bool(images)), name, session_dir, prs_dir, model,
                              resume=record["session_id"], mounts=mounts, effort=effort)
             verdict = eb.normalise_verdict(raw, "see `journalctl -u errata-bot` on the server")
-            if verdict["decision"] == "ERROR":  # lost or broken session: start this thread afresh
+            if verdict["decision"] == "ERROR" and TOO_LONG not in raw:  # lost or broken session: start this thread afresh
                 log.warning("resuming %s failed; running from scratch", record["session_id"])
                 remove_tree(session_dir)
                 session_dir.mkdir(parents=True)
@@ -793,14 +808,18 @@ def handle(job: dict) -> str:
         if not (verdict["decision"] == "FIXED" and eb.changed_allowed_files(course.work, course.clean, course.t.allowed)):
             verdict.pop("testing", None)  # only course fixes are attacked or need a GPU
         if verdict["decision"] == "FIXED" and verdict.get("testing") == "cpu":
-            reply(channel, thread_ts, eb.safe_mentions(verdict["slack_reply"], eb.thread_users(channel, ts, thread_ts))
+            reply(channel, thread_ts, eb.safe_mentions(verdict["slack_reply"], people)
                   + "\n\nI'm now testing this fix adversarially: a second reviewer writes correct solutions the tests "
                   "must accept and wrong ones they must catch with a useful message, and I run them all. I'll post the "
                   "result here.")
             first_reply = verdict["slack_reply"]
             try:
+                before = course.clean
+                if course.pr_url:  # a follow-up: the certificate's "before the fix" is main, not this PR as it was
+                    before = run_dir / "before"
+                    git("worktree", "add", "-q", "--detach", str(before), "origin/main", cwd=course.t.dir, token=course.token)
                 tested = adversarial.run(
-                    work=course.work, orig=course.clean, run_dir=run_dir, name=name, verdict=verdict, raw=raw,
+                    work=course.work, orig=course.clean, before=before, run_dir=run_dir, name=name, verdict=verdict, raw=raw,
                     model=model, attack_model=ATTACK_MODEL, effort=effort, attack_effort=ATTACK_EFFORT,
                     image=IMAGE, here=HERE, session_dir=session_dir,
                     run_claude=lambda w, p, n, sd, m, **kw: run_claude(w, p, n, sd, None, m, **kw),
@@ -813,7 +832,8 @@ def handle(job: dict) -> str:
                 verdict = eb.normalise_verdict(tested.raw, "see `journalctl -u errata-bot` on the server")
                 raw = tested.raw
             revised = verdict["slack_reply"] if verdict["slack_reply"] != first_reply else ""
-            verdict["slack_reply"] = adversarial.slack_summary(tested) + (f"\n\nChanged after testing: {revised}" if revised else "")
+            if verdict["decision"] == "FIXED":  # else there will be no PR, and the reply says why
+                verdict["slack_reply"] = adversarial.slack_summary(tested) + (f"\n\nChanged after testing: {revised}" if revised else "")
             mark("adversarial")
         try:
             out = json.loads(raw)
@@ -867,14 +887,16 @@ def handle(job: dict) -> str:
                         log.warning("posting the test certificate failed: %s", e)
                 if gpu and "course" in pushed:
                     tag = " ".join(f"<@{u}>" for u in sorted(eb.MAINTAINERS))
-                    verdict["slack_reply"] += (f"\n\n⚠️ {tag + ': ' if tag else ''}testing this fix needs a GPU, which I "
-                                               "don't have, so it is untested. What to run is on the PR (\"Needs GPU testing\").")
+                    verdict["slack_reply"] += (f"\n\n⚠️ {tag + ': ' if tag else ''}I could not fully test this fix: that needs a model "
+                                               "download, an API key or a GPU. What to run is on the PR (\"Needs testing by a maintainer\").")
 
         # The repo the answer is about, for an issue or a PR comment: the one that failed its
         # check, else the one Claude named, else the only one it changed, else the course.
         changed_in = [w for w in ws.values() if w.changed]
         about = (ws[next(iter(bad))] if bad else ws.get(str(verdict.get("repo") or ""))
                  or (changed_in[0] if len(changed_in) == 1 else course))
+        if pushed.get(about.t.name) == about.pr_url:  # a follow-up: the PR keeps its first description, so say there what changed
+            verdict["pr_comment"] = verdict.get("pr_comment") or verdict.get("pr_summary")
         commented = ""
         if str(verdict.get("pr_comment") or "").strip() and not DRY_RUN:
             pr_link = about.pr_url or pushed.get(about.t.name, "")
@@ -895,7 +917,7 @@ def handle(job: dict) -> str:
                 save()
             except Exception as e:  # e.g. no Issues permission: the Slack reply still goes out
                 log.warning("filing an issue failed: %s", e)
-        text = eb.safe_mentions(verdict["slack_reply"], eb.thread_users(channel, ts, thread_ts))
+        text = eb.safe_mentions(verdict["slack_reply"], people | eb.MAINTAINERS)
         if model != MODEL:
             text += f"\n\n(Answered with {model}. Say \"use {MODEL}\" to switch back.)"
         if asked == "max":
@@ -903,7 +925,7 @@ def handle(job: dict) -> str:
         elif effort != EFFORT:
             text += f"\n\n(Answered at {effort} effort. Say \"effort {EFFORT}\" to switch back.)"
         for n, url in pushed.items():
-            verb = "Updated the fix PR" if ws[n].pr_url else "Fix PR"
+            verb = "Updated the fix PR" if url == ws[n].pr_url else "Fix PR"
             text += (f"\n\n{verb}{'' if n == 'course' else ' on ' + ws[n].t.repo} "
                      f"(needs a maintainer's review before it is merged): {url}")
         if commented:
@@ -943,7 +965,7 @@ def handle(job: dict) -> str:
 
 
 def flag_on_pr(repo: str, number: int, tested, verdict: dict, token: str) -> None:
-    """Post the adversarial test certificate, or the GPU-testing request, on the PR, and label it."""
+    """Post the adversarial test certificate, or the request to test the fix, on the PR, and label it."""
     labels = []
     if tested:
         for body in adversarial.certificate(tested, ATTACK_MODEL):
@@ -952,9 +974,9 @@ def flag_on_pr(repo: str, number: int, tested, verdict: dict, token: str) -> Non
     if verdict.get("testing") == "gpu":
         plan = github_safe(str(verdict.get("test_plan") or "(no test plan given)").strip(), set())
         github("POST", f"/repos/{repo}/issues/{number}/comments", token, {"body": (
-            "## Needs GPU testing\n\nerrata-bot has no GPU, so this fix is **untested**. "
-            "Before merging, a maintainer should run:\n\n" + plan)})
-        labels.append("needs GPU testing")
+            "## Needs testing by a maintainer\n\nerrata-bot could not fully test this fix: it can't download models, call APIs "
+            "or use a GPU. Before merging, please run:\n\n" + plan)})
+        labels.append("needs testing")
     if labels:
         try:
             github("POST", f"/repos/{repo}/issues/{number}/labels", token, {"labels": labels})
@@ -965,6 +987,8 @@ def flag_on_pr(repo: str, number: int, tested, verdict: dict, token: str) -> Non
 def push_and_open_pr(t: Target, clean: Path, changed: list[str], verdict: dict, branch: str, pr_url: str,
                      permalink: str, token: str) -> str:
     assert branch.startswith("errata-bot/"), branch  # never anything else, and never main
+    if pr_url and github("GET", f"/repos/{t.repo}/pulls/{pr_url.rsplit('/', 1)[1]}", token)["state"] != "open":
+        branch, pr_url = f"{branch}-{int(time.time())}", ""  # merged or closed while Claude worked: open a new one
     title = eb.pr_title(verdict, changed, clean, t.tag(verdict, changed) if t.tag else "")
     app = github("GET", "/app", jwt.encode(
         {"iat": int(time.time()) - 60, "exp": int(time.time()) + 540, "iss": APP_CLIENT_ID},
@@ -987,13 +1011,6 @@ def push_and_open_pr(t: Target, clean: Path, changed: list[str], verdict: dict, 
     if t.pr_note:
         body += f"\n{t.pr_note}\n"
     pr = github("POST", f"/repos/{t.repo}/pulls", token, {"title": title, "head": branch, "base": "main", "body": body})
-    # Course PRs from the bot count as CONTRIBUTOR, so pr-preview.yml only publishes
-    # their website preview once they carry the `preview` label.
-    if t.name == "course":
-        try:
-            github("POST", f"/repos/{t.repo}/issues/{pr['number']}/labels", token, {"labels": ["preview"]})
-        except urllib.error.HTTPError as e:
-            log.warning("could not add preview label to PR #%s: %s", pr["number"], e)
     return pr["html_url"]
 
 
@@ -1067,6 +1084,7 @@ def worker() -> None:
                 log.exception("could not post the failure reply")
         finally:
             busy.clear()
+            jobs.task_done()
 
 
 def mark_merged() -> None:
@@ -1124,7 +1142,10 @@ def main() -> None:
              ",".join(sorted(ERRATA_CHANNELS)), ", ".join(f"{n}: {t.repo}" for n, t in TARGETS.items()),
              f"{MODEL} of {','.join(MODELS)}", f"{EFFORT} of {','.join(EFFORTS)}", DAILY_CAP,
              ", DRY RUN" if DRY_RUN else "")
-    threading.Event().wait()
+    stop = threading.Event()
+    signal(SIGTERM, lambda *_: stop.set())
+    stop.wait()
+    jobs.join()  # a restart, so every deploy: first answer the mentions already taken (the queue is only in memory)
 
 
 if __name__ == "__main__":

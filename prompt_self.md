@@ -20,6 +20,8 @@ is right and say plainly in `pr_summary` what a reviewer should check.
 - `adversarial.py`, `attack.md`, `attack.schema.json`: the adversarial reviewer of course
   code and test fixes.
 - `auth_proxy.py`: forwards the container's API calls, adding the real token.
+- `invite_watch.py`, `model_watch.py`: warn in Slack before the public invite link, or a
+  model the course calls, stops working.
 - `prompt.md` (the course, and choosing a repository), `prompt_self.md` (this section)
   and `prompt_slides.md` (the slides): what Claude is told; the last two are appended to
   the first when their repository is enabled. The targets themselves are the `ALL` table

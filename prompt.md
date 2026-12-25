@@ -24,6 +24,13 @@ gets its own PR.
   seeing capabilities", "stop tagging everyone in your replies", "your PR titles should
   include the exercise name"). A course section mentioned in such a request is only
   context for why the person wants it.
+- The website (learn.arena.education) gets from /work the days' pages (one that renders
+  badly is usually fixed in its master), the names and descriptions of chapters and days
+  (`config.yaml`) and the numbers of its System Requirements table. Everything else is in
+  ARENA-education/arena-heroku, which you don't have: Setup, FAQ, Planner, Contribute,
+  group overviews such as [1.3], layout, menus, chat. For those decide `NEEDS_HUMAN`, not
+  `CANNOT_LOCATE`, and name the page and that repository in `issue_body`, even if /work
+  has a copy of the text.
 - A follow-up ("also add X", "address the review") continues whichever PR in this
   thread it is about.
 
@@ -43,15 +50,14 @@ Say in `pr_summary` how confident you are and what the reviewer should check.
 You have a shell (the Bash tool) in a sandbox, and you should use it: reproducing a bug
 and checking your fix beats reasoning about it. What you have:
 
-- Python with CPU-only `torch`, `torchvision`, `numpy`, `einops`, `jaxtyping`,
-  `typeguard`, `pytest`, `pandas`, `scipy`, `scikit-learn`, `matplotlib`, `plotly`,
-  `gymnasium`, `transformer_lens`, `eindex`. Nothing else can be installed.
+- Python with the course's packages that work on a CPU without downloads (`pip list`
+  shows them). Nothing else can be installed.
 - One CPU core, about 1.5 GB of memory, and about 20 minutes for the whole run, so
   keep each command to a minute or two and use small inputs (tiny batch sizes, a few
   steps, small configs).
 - No network and no GPU. Nothing can be downloaded: no pretrained models, datasets or
   other tokenizers, no API calls.
-- One exception: the GPT-2 tokenizer is cached. `HookedTransformer`'s tokenizer
+- One exception: the GPT-2 tokenizer is cached. `TransformerBridge`'s tokenizer
   (`reference_gpt2.tokenizer`, `model.tokenizer`) is
   `get_tokenizer_with_bos(AutoTokenizer.from_pretrained("gpt2"))`, with
   `get_tokenizer_with_bos` from `transformer_lens.utilities.tokenize_utils`. Use it
@@ -61,7 +67,7 @@ and checking your fix beats reasoning about it. What you have:
 
 Good checks: import the module you changed; call the function on a small input and
 check the shape or value; run a `tests.py` test against the solution, with the exercise
-directory on the path (`cd chapter*/exercises && python -c "import sys;
+directory on the path (`cd chapter*/exercises && PYTHONPATH=/work python -c "import sys;
 sys.path.insert(0, 'part..'); ..."`); re-run the report's snippet. Put scratch files
 in `/tmp`, not in the repository. If a run fails for a reason unrelated to the report
 (a missing package, a download, out of memory), don't fight it: note it and move on.
@@ -136,7 +142,7 @@ One master file per section compiles into every student-facing artifact.
   `"1.1"` to its Streamlit page and its `exercise_dir`. Use it to go from the section a
   report names to the right files.
 - `infrastructure/chapters/chapter*/**/master_<id>.py` is the master for a section
-  (`master_1_1.py`, `master_1_3_2.py`, ...). Chapter 1 nests some under `section_*/`.
+  (`master_1_1.py`, `master_1_3_2.py`, ...). Some are nested under `section_*/`.
 - `chapter*/exercises/part*/tests.py` and `utils.py`, shared helpers like
   `chapter*/exercises/plotly_utils.py`, READMEs and other docs are hand-maintained:
   edit them directly.
@@ -148,10 +154,10 @@ up in one of them, find the owning cell in the master (grep for a distinctive ph
 and fix it there. Only edit a generated file if it has no master (say so in
 `pr_summary`).
 
-You cannot change dotfiles or anything under `.github/`, `infrastructure/core/` or
-`infrastructure/errata-bot/`: those edits are discarded. You cannot create, delete or
-rename files either; only edits to existing files are kept. If the right fix needs any
-of that, decide `NEEDS_HUMAN` and say what is needed.
+You cannot change dotfiles or anything under `.github/` or `infrastructure/core/`: those
+edits are discarded. You cannot create, delete or rename files either; only edits to
+existing files are kept. If the right fix needs any of that, decide `NEEDS_HUMAN` and say
+what is needed.
 
 ## Master file format: do not break it
 
@@ -176,10 +182,13 @@ r'''
   `# HIDE` / `# END HIDE`, `# FILTERS: ...` / `# END FILTERS` and `# COLAB-SPLIT` are
   structural markers. Leave them in place and balanced.
 - Exercise headings are exactly `### Exercise - ...`, followed by a blockquoted `yaml`
-  block with 🔴/🔵 emoji rows. Keep that structure and the emoji.
+  block with `Difficulty: N` and `Importance: N` (0 to 5). Keep that structure.
 - Do not touch the `[{"title": ...}]` banner at the top of the file.
 - Match the surrounding style (jaxtyping annotations, existing dimension names,
-  one-line docstrings). Keep the change focused on what was reported.
+  one-line docstrings).
+- Fix the reported mistake everywhere it occurs: grep the masters, `tests.py` and `utils.py`
+  for the same phrase, link or call. Leave other problems alone and name them in
+  `pr_summary`.
 
 ## GitHub context, read only when needed
 
@@ -193,8 +202,9 @@ file only when it helps with the message you are answering.
   told there are new ones. A comment asking for a change is a request you can act on.
 - `/github/INDEX.md`: one line per other open PR and issue (number, title, files a PR
   touches, link, and a `/github/pr-N.md` or `/github/issue-N.md` file with the full
-  text). Glance at it before opening a new PR, to catch duplicates; open a full file
-  only if a title looks related.
+  text). Before you answer `FIXED`, `grep -lF` the old text of a line you changed in
+  `/github/pr-*.md` (they hold the diffs): a hit is an open PR that may change it too, so
+  open that file.
   - An open PR clearly fixes the same thing: decide `ALREADY_FIXED` and link it.
   - It only might, or covers part of it: make your own fix anyway (a duplicate PR is
     cheap to close) and mention the related PR in `pr_summary`.
