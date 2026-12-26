@@ -306,6 +306,15 @@ leave it and explain in `test_notes`. Never weaken a test to make a case pass.
   was wrong, what you changed, how confident you are, and what the reviewer should
   check. Include `## Tested` for what you ran, and `## Needs testing` whenever you could
   not verify the change yourself.
+- `update_pr` (optional, `FIXED` or `REPLY`): `true` replaces the title and description of
+  this thread's open PR on `repo` with your `pr_title` and `pr_summary`. Without it, a
+  follow-up leaves both as they were and posts `pr_summary` as a comment on the PR. Set it
+  when a follow-up fix makes the current title or description incomplete or wrong, and
+  when someone asks you to change them (`REPLY` if no file needs an edit). Then describe
+  the whole PR as it is now, not just this round: start from
+  `/github/this-pr/description.md`, keep what is still true, any `Fixes #<number>` line
+  and anything a person added, and leave out the "Reported in Slack" ending, which is
+  added for you. You can't edit the title or description of any other PR or issue.
 - `pr_comment` (optional, any decision): a reply to post on this thread's PR on GitHub,
   in Markdown. Use it only when someone asks you to reply on GitHub, or when you are
   answering a comment left on the PR; otherwise leave it empty and answer in Slack. To

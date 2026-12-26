@@ -36,11 +36,15 @@
     },
     "pr_title": {
       "type": "string",
-      "description": "FIXED only. Short PR title, without any [tags]: they are added for you. E.g. 'Fix LayerNorm docstring shape'."
+      "description": "FIXED, or with `update_pr`. Short PR title, without any [tags]: they are added for you. E.g. 'Fix LayerNorm docstring shape'."
     },
     "pr_summary": {
       "type": "string",
-      "description": "FIXED only. PR description in Markdown: what was wrong, what changed, how you checked it."
+      "description": "FIXED, or with `update_pr`. PR description in Markdown: what was wrong, what changed, how you checked it."
+    },
+    "update_pr": {
+      "type": "boolean",
+      "description": "Optional, only if this thread already has an open PR on `repo`. true replaces that PR's title and description on GitHub with `pr_title` and `pr_summary`, which must then describe the whole PR as it is now, not just this round. Use it when a follow-up FIXED outgrows the current title or description, or with REPLY (no file edits) when asked to change them."
     },
     "issue_title": {
       "type": "string",
