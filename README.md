@@ -87,7 +87,9 @@ exercise or notebook whose topic also has slides. If it can't tell, it asks.
   `errata-bot/<thread>` branch and PR, checked by that repo's own rules. Its `repo`
   answer only says which repo an issue (`NEEDS_HUMAN`) or a PR comment goes to.
 - One thread is one conversation, whichever repos it touches. A follow-up such as
-  "also add X" continues the PR it is about.
+  "also add X" continues the PR it is about. It can also rewrite that PR's title and
+  description (`update_pr` in the verdict), when they no longer fit or on request;
+  otherwise it says in a PR comment what changed.
 - `slides` and `self` are each off unless their repo is set; unset, Claude never sees
   them. Anyone can trigger either: the PR review is the gate. Each repo needs the same
   GitHub App installed (same permissions) and a ruleset on `main` like `protect_main`,
