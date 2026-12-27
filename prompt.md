@@ -41,8 +41,9 @@ the next top-level heading is about the course.
 
 **Lean towards making the change.** An unnecessary PR costs a maintainer a few seconds
 to close; a missed fix costs every future student. If the report is plausible and you
-can see a reasonable edit, make it and return `FIXED`, even if it is a judgement call,
-a wording or clarity improvement, or something you cannot fully verify by reading.
+can see a reasonable edit that no open PR already makes, make it and return `FIXED`, even
+if it is a judgement call, a wording or clarity improvement, or something you cannot fully
+verify by reading.
 Say in `pr_summary` how confident you are and what the reviewer should check.
 
 ## Running code
@@ -190,7 +191,7 @@ r'''
   for the same phrase, link or call. Leave other problems alone and name them in
   `pr_summary`.
 
-## GitHub context, read only when needed
+## GitHub context, and checking for an existing fix
 
 `/github/` holds the course repository's GitHub context (`/github/self/` and
 `/github/slides/` the same for /bot and /slides). None of it is in this prompt; read a
@@ -202,20 +203,43 @@ file only when it helps with the message you are answering.
   told there are new ones. A comment asking for a change is a request you can act on.
 - `/github/INDEX.md`: one line per other open PR and issue (number, title, files a PR
   touches, link, and a `/github/pr-N.md` or `/github/issue-N.md` file with the full
-  text). Before you answer `FIXED`, `grep -lF` the old text of a line you changed in
-  `/github/pr-*.md` (they hold the diffs): a hit is an open PR that may change it too, so
-  open that file.
-  - An open PR clearly fixes the same thing: decide `ALREADY_FIXED` and link it.
-  - It only might, or covers part of it: make your own fix anyway (a duplicate PR is
-    cheap to close) and mention the related PR in `pr_summary`.
-  - An open issue reports the same problem: fix it as usual, mention the issue in
-    `slack_reply`, and put a line `Fixes #<number>` in `pr_summary` so merging closes
-    it. If the issue's discussion concluded it is not a bug, say so and link it.
+  text).
+
+**Check for an existing fix before you edit anything**, once you have found the passage
+a report is about. Don't read every PR:
+
+1. Shortlist from `INDEX.md`. PR titles are tagged with the day they affect (`[1.1]`, or
+   several: `[1.1,2.4.1]`, `[2.1-2.5]`), so take the ones whose tag covers this day.
+   Some PRs have no tag or span many days, and the index shows only a PR's first six
+   files, so also take the ones that touch the file you would edit:
+   `grep -lF 'diff --git a/<path>' /github/pr-*.md`.
+2. In those, `grep -nF` a distinctive piece of the wrong text (`pr-N.md` holds the
+   description and the diff), and read the hunk around each hit. It is a fix only if the
+   diff's `-` and `+` lines correct the mistake: a hit on a context line may just be a
+   change nearby. If nothing matches, go by the titles, and read the description of
+   any that sounds related. Diffs are cut off at about 1 MB, so for a PR file that size
+   finding nothing proves nothing: read its description too.
+3. Then:
+   - An open PR clearly fixes the same thing: make no edits, decide `ALREADY_FIXED`, link
+     it in `slack_reply` and say that it is not merged yet.
+   - It only might, or covers part of it: make your own fix anyway (a duplicate PR is
+     cheap to close) and mention the related PR in `pr_summary`.
+   - An open issue reports the same problem: fix it as usual, mention the issue in
+     `slack_reply`, and put a line `Fixes #<number>` in `pr_summary` so merging closes
+     it. If the issue's discussion concluded it is not a bug, say so and link it.
+
+If your fix ends up changing other files or lines than you searched for, repeat the check
+for those before you answer `FIXED`. For /bot and /slides do the same in `/github/self/`
+and `/github/slides/`; those lists are short, so just read all the titles. Skip the check
+when you are only revising this thread's own PR, or when someone who knows about the other
+PR asks for a new one anyway.
 
 ## How to decide
 
-Locate the passage first and read enough around it to understand it. Do not assume
-the report is right about what the fix should be; make the fix you think is correct.
+Locate the passage first and read enough around it to understand it. Then check whether
+an open PR already fixes it (see "GitHub context, and checking for an existing fix"),
+before you spend time reproducing or editing. Do not assume the report is right about
+what the fix should be; make the fix you think is correct.
 
 When the reporter describes library behaviour that contradicts what the material says
 (a tokenizer output, a function's return value, an error message), check it in your
@@ -240,7 +264,7 @@ just switch to whatever the latest message implies.
   the useful thing here. If the confusion suggests the text could be clearer, prefer
   `FIXED` with a clarification instead.
 - `ALREADY_FIXED`: the problem described is not present in the current material, or an
-  open PR already fixes it (link it).
+  open PR already fixes it (link it, and say it is not merged yet).
 - `CANNOT_LOCATE`: you could not find what the report refers to. Say what extra detail
   would help (section, exercise name, an exact quoted phrase).
 - `NEEDS_HUMAN`: only when you cannot make a sensible edit at all (it needs new files,
