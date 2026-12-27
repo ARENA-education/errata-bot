@@ -49,7 +49,8 @@ def mention(monkeypatch, tmp_path):
         return {"permalink": "https://slack/1", "messages": [{"ts": "1.2", "user": "U1", "text": "<@UBOT> a typo"}]}
 
     def github(method, path, token, body=None):
-        return {"state": "open", "slug": "bot", "id": 1, "number": 2, "html_url": "https://github.com/o/course/pull/2"}
+        return {"state": "open", "slug": "bot", "id": 1, "number": 2, "html_url": "https://github.com/o/course/pull/2",
+                "title": "Old title", "body": "Old text"}
 
     monkeypatch.setattr(eb, "slack", slack)
     monkeypatch.setattr(bot, "github", github)
@@ -60,7 +61,8 @@ def mention(monkeypatch, tmp_path):
             (clean / "notes.md").write_text("old\n")
             subprocess.run("git init -q && git add .", shell=True, cwd=clean, check=True)
             shutil.copytree(clean, run_dir / "work")
-            return bot.Workspace(t, "token", "errata-bot/1-2", clean, run_dir / "work", b"", "", pr_url=pr_url)
+            return bot.Workspace(t, "token", "errata-bot/1-2", clean, run_dir / "work", b"", "",
+                                 {"title": "Old title", "body": "Old text"}, pr_url)
 
         monkeypatch.setattr(bot, "prepare", prepare)
         monkeypatch.setattr(bot, "run_claude", claude)

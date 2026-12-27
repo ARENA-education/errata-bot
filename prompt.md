@@ -301,7 +301,7 @@ leave it and explain in `test_notes`. Never weaken a test to make a case pass.
   tag people who have posted in the thread.
 - `section` (for `FIXED` and `NEEDS_HUMAN`): the section id the fix is in, such as `2.4` or `1.3.2`,
   or `docs`, `tests` or `infra` if it is not in one section.
-- `pr_title` and `pr_summary` (for `FIXED` only): a short title, without any `[tags]`
+- `pr_title` and `pr_summary` (for `FIXED`, and with `update_pr`): a short title, without any `[tags]`
   (the `[errata-bot][2.4]` prefix is added for you), and a short description of what
   was wrong, what you changed, how confident you are, and what the reviewer should
   check. Include `## Tested` for what you ran, and `## Needs testing` whenever you could

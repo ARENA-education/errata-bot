@@ -178,6 +178,31 @@ def test_a_follow_up_says_on_the_pr_what_changed(mention, monkeypatch):
     assert len(comments) == 1 and comments[0].startswith("It was wrong.")
 
 
+@pytest.mark.parametrize("decision, meanwhile", [("FIXED", ""), ("REPLY", ""), ("FIXED", " and a note by Ann")])
+def test_a_follow_up_can_rewrite_the_title_and_description(mention, monkeypatch, decision, meanwhile):
+    github, sent = bot.github, []
+
+    def keep_writes(method, path, token, body=None):
+        if body:
+            sent.append((method, path, body))
+        out = github(method, path, token, body)
+        return {**out, "body": out["body"] + meanwhile}
+
+    def claude(work, *args, **kw):
+        if decision == "FIXED":
+            fix(work)
+        return verdict(decision=decision, update_pr=True)
+
+    monkeypatch.setattr(bot, "github", keep_writes)
+    reply = mention(claude, "https://github.com/o/course/pull/1")
+    (method, path, body), = sent
+    if meanwhile:  # their words stay, and the summary goes in a comment
+        assert path.endswith("/issues/1/comments") and "I couldn't update the PR's title and description" in reply
+    else:
+        assert (method, path) == ("PATCH", "/repos/o/course/pulls/1") and "Updated the PR's title and description" in reply
+        assert body["title"] == "[errata-bot][misc] A fix" and "Reported in Slack: https://slack/1" in body["body"]
+
+
 def test_a_large_diff_is_kept_whole(monkeypatch, tmp_path):
     diff = "+a line\n" * 90_000 + "-the old text"  # about as long as in the course's largest PRs
     pr = {"number": 9, "title": "", "html_url": "", "head": {"ref": "x", "sha": "1"}}

@@ -576,7 +576,11 @@ def update_pr(w: "Workspace", verdict: dict, permalink: str) -> None:
         new["body"] = pr_body(w.t, verdict, permalink)
     if not new:
         raise ValueError("update_pr without a pr_title or pr_summary")
-    github("PATCH", f"/repos/{w.t.repo}/pulls/{w.pr_url.rsplit('/', 1)[1]}", w.token, new)
+    path = f"/repos/{w.t.repo}/pulls/{w.pr_url.rsplit('/', 1)[1]}"
+    now = github("GET", path, w.token)
+    if (now["title"], now["body"]) != (w.pr["title"], w.pr["body"]):
+        raise RuntimeError("someone edited them while Claude worked")  # Claude has not seen that edit
+    github("PATCH", path, w.token, new)
 
 
 IMAGES_NOTE = ("Images attached to the thread's messages are in /images (read-only); view one with your Read tool. "

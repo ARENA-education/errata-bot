@@ -44,7 +44,7 @@
     },
     "update_pr": {
       "type": "boolean",
-      "description": "Optional, only if this thread already has an open PR on `repo`. true replaces that PR's title and description on GitHub with `pr_title` and `pr_summary`, which must then describe the whole PR as it is now, not just this round. Use it when a follow-up FIXED outgrows the current title or description, or with REPLY (no file edits) when asked to change them."
+      "description": "Optional, only if this thread already has an open PR on `repo`. true replaces that PR's title and description on GitHub with `pr_title` and `pr_summary`, which must then describe the whole PR as it is now, not just this round: start from this-pr/description.md, keep what is still true, any 'Fixes #N' line and what people added, and leave out the 'Reported in Slack' ending (added for you). Use it when a follow-up FIXED outgrows the current title or description, or with REPLY (no file edits) when asked to change them."
     },
     "issue_title": {
       "type": "string",
