@@ -238,7 +238,7 @@ def normalise_verdict(raw: str, log_hint: str) -> dict:
             }
         print(f"Claude did not return a verdict: {message!r}", file=sys.stderr)
 
-    # As in verdict.schema.json: only strings and integers. Slack takes about 40,000 characters and GitHub 65,536.
+    # As in verdict.schema.json: only strings, integers and booleans (which are ints). Slack takes about 40,000 characters and GitHub 65,536.
     return {k: TOKEN_RE.sub("[redacted]", v[:60_000]) if isinstance(v, str) else v for k, v in verdict.items() if isinstance(v, (str, int))}
 
 
